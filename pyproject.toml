@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "chola-swapsafe"
+version = "0.1.0.dev0"
+description = "Is the new model safe to switch to? Paired, statistically honest model-swap checks for LLM and ML evals."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "Gautam Ramesh" }]
+keywords = ["llm", "evaluation", "statistics", "non-inferiority", "model-migration", "quantization", "ci"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = ["numpy>=1.24", "scipy>=1.11"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+# reference library for cross-check tests (skipped if not installed)
+crosscheck = ["statsmodels>=0.14"]
+
+[project.scripts]
+swapsafe = "chola_swapsafe.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/gautam0901-maker/chola-swapsafe"
+Issues = "https://github.com/gautam0901-maker/chola-swapsafe/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/chola_swapsafe"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100

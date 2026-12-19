@@ -1,0 +1,118 @@
+"""Load per-case results from CSV, JSONL or JSON.
+
+Expected fields per row (common aliases are accepted):
+  case_id  (id, case, test_id, input_id, question_id)
+  score    (passed, pass, correct, success, value, accuracy)  -> number or true/false
+  run      (optional: repeat, trial, seed, sample)              -> integer
+  slice    (optional: category, group, tag)
+
+Importers for promptfoo / DeepEval / Inspect / lm-eval-harness come later and
+will convert into the same Record list.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+from typing import Any
+
+from .align import Record
+
+CASE_KEYS = ["case_id", "id", "case", "test_id", "input_id", "question_id"]
+SCORE_KEYS = ["score", "passed", "pass", "correct", "success", "value", "accuracy"]
+RUN_KEYS = ["run", "repeat", "trial", "seed", "sample"]
+SLICE_KEYS = ["slice", "category", "group", "tag"]
+
+_TRUE = {"true", "pass", "passed", "yes", "y", "correct", "ok"}
+_FALSE = {"false", "fail", "failed", "no", "n", "incorrect", "wrong"}
+
+
+class InputError(ValueError):
+    pass
+
+
+def _pick(row: dict[str, Any], keys: list[str], wanted: str | None) -> tuple[str | None, Any]:
+    if wanted:
+        return (wanted, row[wanted]) if wanted in row else (None, None)
+    lower = {k.lower(): k for k in row}
+    for k in keys:
+        if k in lower:
+            return lower[k], row[lower[k]]
+    return None, None
+
+
+def _to_score(v: Any, where: str) -> float:
+    if isinstance(v, bool):
+        return 1.0 if v else 0.0
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip().lower()
+    if s in _TRUE:
+        return 1.0
+    if s in _FALSE:
+        return 0.0
+    try:
+        return float(s)
+    except ValueError as e:
+        raise InputError(f"{where}: cannot read score value {v!r}") from e
+
+
+def _rows(path: Path) -> list[dict[str, Any]]:
+    text = path.read_text(encoding="utf-8-sig")
+    suf = path.suffix.lower()
+    if suf == ".csv":
+        return list(csv.DictReader(text.splitlines()))
+    if suf in (".jsonl", ".ndjson"):
+        out = []
+        for i, line in enumerate(text.splitlines(), 1):
+            if line.strip():
+                try:
+                    out.append(json.loads(line))
+                except json.JSONDecodeError as e:
+                    raise InputError(f"{path}:{i}: invalid JSON ({e.msg})") from e
+        return out
+    if suf == ".json":
+        data = json.loads(text)
+        if isinstance(data, dict) and isinstance(data.get("results"), list):
+            data = data["results"]
+        if not isinstance(data, list):
+            raise InputError(f"{path}: expected a JSON list of rows")
+        return data
+    raise InputError(f"{path}: unsupported file type '{suf}' (use .csv, .jsonl or .json)")
+
+
+def load_records(
+    path: str | Path, *, score_field: str | None = None, case_field: str | None = None
+) -> list[Record]:
+    path = Path(path)
+    if not path.exists():
+        raise InputError(f"file not found: {path}")
+    records = []
+    for i, row in enumerate(_rows(path), 1):
+        where = f"{path.name} row {i}"
+        if not isinstance(row, dict):
+            raise InputError(f"{where}: expected an object/row")
+        _, cid = _pick(row, CASE_KEYS, case_field)
+        if cid is None or str(cid) == "":
+            raise InputError(f"{where}: no case id (expected one of {CASE_KEYS})")
+        _, sc = _pick(row, SCORE_KEYS, score_field)
+        if sc is None or str(sc) == "":
+            raise InputError(f"{where}: no score (expected one of {SCORE_KEYS})")
+        _, run = _pick(row, RUN_KEYS, None)
+        _, sl = _pick(row, SLICE_KEYS, None)
+        try:
+            run_i = int(run) if run not in (None, "") else 0
+        except (TypeError, ValueError) as e:
+            raise InputError(f"{where}: run must be an integer, got {run!r}") from e
+        records.append(
+            Record(
+                case_id=str(cid),
+                score=_to_score(sc, where),
+                run=run_i,
+                slice=None if sl in (None, "") else str(sl),
+            )
+        )
+    if not records:
+        raise InputError(f"{path}: no rows found")
+    return records
