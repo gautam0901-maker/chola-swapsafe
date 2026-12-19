@@ -17,6 +17,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .agreement import OutputRecord
 from .align import Record
 
 CASE_KEYS = ["case_id", "id", "case", "test_id", "input_id", "question_id"]
@@ -116,3 +117,52 @@ def load_records(
     if not records:
         raise InputError(f"{path}: no rows found")
     return records
+
+
+OUTPUT_KEYS = [
+    "output", "prediction", "pred", "predicted", "logits", "probs", "probabilities",
+    "embedding", "vector", "response", "answer", "label", "value",
+]
+TARGET_KEYS = ["target", "ground_truth", "expected", "gold", "reference", "y_true"]
+
+
+def _csv_cell(v: Any) -> Any:
+    """CSV cells are text; read JSON-looking cells ([1,2], 3, true) as values."""
+    if not isinstance(v, str):
+        return v
+    try:
+        return json.loads(v)
+    except (json.JSONDecodeError, ValueError):
+        return v
+
+
+def load_outputs(
+    path: str | Path,
+    *,
+    output_field: str | None = None,
+    case_field: str | None = None,
+    target_field: str | None = None,
+) -> list[OutputRecord]:
+    """Load raw outputs (labels, text, numbers or number lists) per case."""
+    path = Path(path)
+    if not path.exists():
+        raise InputError(f"file not found: {path}")
+    is_csv = path.suffix.lower() == ".csv"
+    out = []
+    for i, row in enumerate(_rows(path), 1):
+        where = f"{path.name} row {i}"
+        if not isinstance(row, dict):
+            raise InputError(f"{where}: expected an object/row")
+        _, cid = _pick(row, CASE_KEYS, case_field)
+        if cid is None or str(cid) == "":
+            raise InputError(f"{where}: no case id (expected one of {CASE_KEYS})")
+        key, val = _pick(row, OUTPUT_KEYS, output_field)
+        if key is None:
+            raise InputError(f"{where}: no output (expected one of {OUTPUT_KEYS})")
+        _, tgt = _pick(row, TARGET_KEYS, target_field)
+        if is_csv:
+            val, tgt = _csv_cell(val), (None if tgt in (None, "") else _csv_cell(tgt))
+        out.append(OutputRecord(case_id=str(cid), value=val, target=tgt))
+    if not out:
+        raise InputError(f"{path}: no rows found")
+    return out

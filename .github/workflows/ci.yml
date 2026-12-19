@@ -21,3 +21,4 @@ jobs:
       - run: ruff check src tests scripts
       - run: pytest -q
       - run: swapsafe compare examples/old.jsonl examples/new.jsonl --margin 0.02
+      - run: swapsafe diff examples/runtime_a.jsonl examples/runtime_b.jsonl --max-change-rate 0.01 --mode argmax --margin 0.01

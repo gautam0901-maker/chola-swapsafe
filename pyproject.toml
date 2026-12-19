@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "chola-swapsafe"
-version = "0.1.0.dev0"
+version = "0.2.0.dev0"
 description = "Is the new model safe to switch to? Paired, statistically honest model-swap checks for LLM and ML evals."
 readme = "README.md"
 requires-python = ">=3.10"

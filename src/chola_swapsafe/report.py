@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict
 
+from .agreement import AgreementResult, _short
 from .compare import CompareResult
 from .decision import Verdict
 
@@ -120,3 +121,128 @@ def to_json(r: CompareResult) -> str:
     d["verdict"] = r.verdict.value
     d["stats"] = asdict(r.stats)
     return json.dumps(d, indent=2)
+
+
+# ------------------------------------------------------------ agreement mode
+
+_AGREE_HEADLINE = {
+    "SAFE": "SAFE - outputs are preserved",
+    "WORSE": "CHANGED - too many outputs differ",
+    "NOT_ENOUGH_DATA": "NOT ENOUGH DATA - cannot decide yet",
+}
+
+_MODE_TEXT = {
+    "exact": "exact match",
+    "numeric": "numbers equal within tolerance",
+    "argmax": "same top-1 class (argmax)",
+}
+
+
+def _pct(x: float) -> str:
+    return f"{x * 100:.2f}%"
+
+
+def _agree_explain(a: AgreementResult) -> str:
+    conf = f"{a.confidence:.0%}"
+    if a.verdict is Verdict.SAFE:
+        return (
+            f"With {conf} confidence at most {_pct(a.ci_high)} of outputs change, "
+            f"below your {_pct(a.max_change_rate)} limit."
+        )
+    if a.verdict is Verdict.WORSE:
+        return (
+            f"With {conf} confidence at least {_pct(a.ci_low)} of outputs change, "
+            f"above your {_pct(a.max_change_rate)} limit."
+        )
+    msg = (
+        f"The {conf} interval [{_pct(a.ci_low)}, {_pct(a.ci_high)}] still includes "
+        f"your {_pct(a.max_change_rate)} limit."
+    )
+    if a.suggested_n:
+        msg += f" At the change rate seen here, about {a.suggested_n} cases would be needed to decide."
+    elif a.change_rate >= a.max_change_rate:
+        msg += " The change rate seen here is already above your limit."
+    return msg
+
+
+def agreement_to_text(a: AgreementResult, show_changed: int = 10) -> str:
+    lines = ["chola-swapsafe: does the new system give the same outputs?", ""]
+    lines.append(f"Cases compared : {a.n_cases} (paired by case_id)")
+    rule = _MODE_TEXT[a.mode]
+    if a.mode == "numeric":
+        rule += f" (rtol={a.rtol:g}, atol={a.atol:g})"
+    lines.append(f"Same means     : {rule}")
+    lines.append(
+        f"Changed        : {a.n_changed} of {a.n_cases} = {_pct(a.change_rate)}   "
+        f"{a.confidence:.0%} CI [{_pct(a.ci_low)}, {_pct(a.ci_high)}]"
+    )
+    if a.max_abs_diff is not None:
+        lines.append(
+            f"Number drift   : max |diff| {a.max_abs_diff:.3g}, per-case max |diff| "
+            f"median {a.median_case_max_abs_diff:.3g}, p99 {a.p99_case_max_abs_diff:.3g}"
+        )
+    lines.append(f"Limit          : at most {_pct(a.max_change_rate)} of outputs may change")
+    lines += ["", f"VERDICT: {_AGREE_HEADLINE[a.verdict.value]}", f"  {_agree_explain(a)}"]
+    if a.changed and show_changed > 0:
+        lines += ["", f"Changed cases ({len(a.changed)}):"]
+        for ch in a.changed[:show_changed]:
+            extra = f"   max |diff| {ch.max_abs_diff:.3g}" if ch.max_abs_diff is not None else ""
+            lines.append(f"  - {ch.case_id}: {_short(ch.old)} -> {_short(ch.new)}{extra}")
+        if len(a.changed) > show_changed:
+            lines.append(f"  ... and {len(a.changed) - show_changed} more")
+    if a.accuracy is not None:
+        r, s = a.accuracy, a.accuracy.stats
+        lines += [
+            "",
+            "Accuracy against targets (paired):",
+            (
+                f"  Old / New      : {s.p_old:.1%} / {s.p_new:.1%}   "
+                f"change {_pts(s.diff, True)} [{_pts(s.ci_low, True)}, {_pts(s.ci_high, True)}]"
+            ),
+            f"  VERDICT        : {r.verdict.headline}",
+        ]
+    if a.dropped_old or a.dropped_new:
+        lines.append(
+            f"\nDropped (not in both): {len(a.dropped_old)} only in old, {len(a.dropped_new)} only in new"
+        )
+    for w in a.warnings:
+        lines.append(f"Warning: {w}")
+    lines.append(f"\nMethod: {a.method}")
+    return "\n".join(lines)
+
+
+def agreement_to_markdown(a: AgreementResult, show_changed: int = 10) -> str:
+    icon = {"SAFE": "✅", "WORSE": "❌", "NOT_ENOUGH_DATA": "⚠️"}[a.verdict.value]
+    out = [
+        f"### {icon} swapsafe diff: {_AGREE_HEADLINE[a.verdict.value]}",
+        "",
+        _agree_explain(a),
+        "",
+        "| | value |",
+        "|---|---|",
+        f"| Cases (paired) | {a.n_cases} |",
+        f"| Same means | {_MODE_TEXT[a.mode]} |",
+        (
+            f"| Changed ({a.confidence:.0%} CI) | {a.n_changed} = {_pct(a.change_rate)} "
+            f"[{_pct(a.ci_low)}, {_pct(a.ci_high)}] |"
+        ),
+        f"| Limit | {_pct(a.max_change_rate)} |",
+    ]
+    if a.max_abs_diff is not None:
+        out.append(f"| Max abs diff | {a.max_abs_diff:.3g} |")
+    if a.accuracy is not None:
+        s = a.accuracy.stats
+        out.append(f"| Accuracy old / new | {s.p_old:.1%} / {s.p_new:.1%} ({a.accuracy.verdict.value}) |")
+    if a.changed and show_changed > 0:
+        out += ["", "<details><summary>Changed cases</summary>", ""]
+        out += [f"- `{c.case_id}`: {_short(c.old)} → {_short(c.new)}" for c in a.changed[:show_changed]]
+        out += ["", "</details>"]
+    return "\n".join(out)
+
+
+def agreement_to_json(a: AgreementResult) -> str:
+    d = asdict(a)
+    d["verdict"] = a.verdict.value
+    if a.accuracy is not None:
+        d["accuracy"] = json.loads(to_json(a.accuracy))
+    return json.dumps(d, indent=2, default=str)
