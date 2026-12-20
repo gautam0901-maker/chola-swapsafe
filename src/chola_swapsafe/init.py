@@ -180,7 +180,23 @@ def render(target: str, kind: str | None = None, name: str = "harness.py") -> tu
     else:
         cmd = target if "{input}" in target else target + " {input}"
         body = _CLI.format(command=cmd)
-    return kind, head + body
+    return kind, head + body + _COMPARE_HELP
+
+
+_COMPARE_HELP = '''
+
+# --- Optional: YOUR rules for what counts as "the same" (saved with the recording) ---------
+# Keys are case-id patterns (* = anything). Every change a rule accepts is still listed in the
+# report, so a rule never hides anything silently. Remove the leading '# ' to use it.
+#
+# COMPARE = {
+#     "*":         {"ignore": ["timestamp"], "reason": "changes on every run"},
+#     "resize/*":  {"atol": 1, "reason": "1 grey level of rounding is fine"},
+#     "cluster/*": {"unordered": ["labels"], "atol": 0.01},
+#     "boxes/*":   {"fields": {"boxes[*][*]": {"atol": 2.0}, "scores[*]": {"atol": 0.02}}},
+#     "old_api/*": {"skip": True, "reason": "we no longer use this"},
+# }
+'''
 
 
 def write_harness(target: str, out: str | Path, kind: str | None = None, force: bool = False) -> str:

@@ -230,7 +230,10 @@ def agreement_to_text(a: AgreementResult, show_changed: int = 10, review=None) -
     lines.append(
         f"Changed        : {a.n_changed} of {a.n_cases} = {_pct(a.change_rate)}   "
         f"{a.confidence:.0%} CI [{_pct(a.ci_low)}, {_pct(a.ci_high)}]"
-        + ("   (all outputs identical)" if a.n_changed == 0 and a.n_cases else "")
+        + (("   (all outputs identical)" if a.max_abs_diff == 0
+             else f"   (all outputs equal within the tolerance; largest difference {a.max_abs_diff:.3g})"
+             if a.max_abs_diff else "   (no differences beyond the tolerance)")
+           if a.n_changed == 0 and a.n_cases else "")
     )
     if a.max_abs_diff is not None:
         lines.append(
@@ -240,6 +243,10 @@ def agreement_to_text(a: AgreementResult, show_changed: int = 10, review=None) -
     if a.baseline_used:
         lines.append(f"Noise baseline : {len(a.unstable_ids)} case(s) change even between two OLD runs "
                      "(left out of the verdict)")
+    if a.rules_used:
+        acc = len(a.accepted_by_rules)
+        lines.append(f"Rules          : {len(a.rules_used)} comparison rule(s); {acc} change(s) accepted by them; "
+                     f"{len(a.skipped_ids)} case(s) skipped")
     if a.new_crashes or a.fixed_crashes or a.both_crash:
         lines.append(
             f"Crashes        : {len(a.new_crashes)} NEW, {len(a.fixed_crashes)} fixed, "
@@ -251,13 +258,17 @@ def agreement_to_text(a: AgreementResult, show_changed: int = 10, review=None) -
 
     if a.groups and a.n_changed:
         changed_groups = [g for g in a.groups if g["changed"]]
-        same = [g["group"] for g in a.groups if not g["changed"]]
+        same = [g["group"] for g in a.groups if not g["changed"] and not g.get("unstable")]
+        noisy = [g for g in a.groups if g.get("unstable")]
         lines += ["", "Changed by group (case id before '/'):"]
         for g in changed_groups[:15]:
             lines.append(f"  {g['group']:<24} {g['changed']:>4} of {g['cases']:<4} cases changed")
         if same:
             shown = ", ".join(same[:12]) + (f", ... (+{len(same) - 12})" if len(same) > 12 else "")
             lines.append(f"  unchanged ({len(same)} groups): {shown}")
+        if noisy:
+            lines.append("  non-deterministic (baseline, left out): "
+                         + ", ".join(f"{g['group']} {g['unstable']} of {g['cases']}" for g in noisy))
 
     if a.path_changes:
         lines += ["", "What changed (cases affected, by field):"]
@@ -285,13 +296,16 @@ def agreement_to_text(a: AgreementResult, show_changed: int = 10, review=None) -
             )
 
     if a.changed and show_changed > 0:
-        lines += ["", f"Changed cases ({len(a.changed)}):"]
+        nn = sum(1 for ch in a.changed if ch.unstable)
+        head = f"{len(a.changed) - nn}" + (f" + {nn} non-deterministic, marked [noise]" if nn else "")
+        lines += ["", f"Changed cases ({head}):"]
         for ch in a.changed[:show_changed]:
+            tag = "[noise] " if ch.unstable else ""
             if ch.summary:
-                lines.append(f"  - {ch.case_id}: {ch.summary}")
+                lines.append(f"  - {tag}{ch.case_id}: {ch.summary}")
                 continue
             extra = f"   max |diff| {ch.max_abs_diff:.3g}" if ch.max_abs_diff is not None else ""
-            lines.append(f"  - {ch.case_id}: {_short(ch.old)} -> {_short(ch.new)}{extra}")
+            lines.append(f"  - {tag}{ch.case_id}: {_short(ch.old)} -> {_short(ch.new)}{extra}")
         if len(a.changed) > show_changed:
             lines.append(f"  ... and {len(a.changed) - show_changed} more")
     if a.accuracy is not None:

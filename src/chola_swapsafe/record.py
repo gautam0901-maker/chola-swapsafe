@@ -61,6 +61,12 @@ def load_harness(path: str | Path) -> ModuleType:
     for name in ("cases", "run"):
         if not callable(getattr(mod, name, None)):
             raise HarnessError(f"{path.name} must define a function '{name}()'")
+    if getattr(mod, "COMPARE", None) is not None:  # check the rules before running anything
+        from .rules import parse_rules
+        try:
+            parse_rules(mod.COMPARE, f"{path.name} COMPARE")
+        except ValueError as e:
+            raise HarnessError(str(e)) from e
     return mod
 
 
@@ -206,5 +212,8 @@ def record(
     }
     if extra_info is not None:
         meta["info"] = extra_info
+    if getattr(mod, "COMPARE", None) is not None:  # your comparison rules travel with the recording
+        from .rules import rules_to_jsonable
+        meta["compare_rules"] = rules_to_jsonable(mod.COMPARE)
     Path(str(out) + ".meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return meta

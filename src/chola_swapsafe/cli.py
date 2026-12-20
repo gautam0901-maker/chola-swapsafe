@@ -95,6 +95,12 @@ def _parser() -> argparse.ArgumentParser:
     d.add_argument("--case-field", default=None)
     d.add_argument("--target-field", default=None)
     d.add_argument(
+        "--rules", default=None, metavar="FILE",
+        help="comparison rules (.toml / .json), added after the COMPARE rules saved from the test script",
+    )
+    d.add_argument("--no-rules", action="store_true",
+                    help="ignore all comparison rules (COMPARE in the test script and --rules)")
+    d.add_argument(
         "--baseline", default=None, metavar="OLD_AGAIN",
         help="a second recording of the OLD version: cases that change even without the update "
         "are marked as noise and left out of the verdict",
@@ -136,6 +142,12 @@ def _parser() -> argparse.ArgumentParser:
     sh.add_argument("--atol", type=float, default=1e-5)
     sh.add_argument("--normalize-text", action="store_true")
     sh.add_argument("--limit", type=int, default=8, help="differing positions to list per array")
+    sh.add_argument("--rules", default=None, metavar="FILE", help="comparison rules file (.toml/.json)")
+    sh.add_argument("--no-rules", action="store_true", help="ignore all comparison rules")
+    sh.add_argument("--baseline", metavar="OLD_AGAIN",
+                    help="second recording of the OLD version: tells if this case is just non-deterministic")
+    sh.add_argument("--small-change", type=float, default=0.02,
+                    help="differences up to this share of the value range count as rounding (default 0.02)")
 
     ck = sub.add_parser("check", help="run several checks from a TOML file; SAFE only if all pass")
     ck.add_argument("config", help="e.g. swapsafe.toml")
@@ -180,6 +192,24 @@ def _plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_rules(args, old_path: str, new_path: str):
+    """COMPARE rules saved in the recordings (NEW first, else OLD) + an optional --rules file."""
+    from .rules import Rules, load_rules_file, parse_rules
+    if getattr(args, "no_rules", False):
+        return None, ["comparison rules switched off (--no-rules)"]
+    notes: list[str] = []
+    rules = Rules()
+    mo, mn = load_meta(old_path) or {}, load_meta(new_path) or {}
+    co, cn = mo.get("compare_rules"), mn.get("compare_rules")
+    if cn is not None or co is not None:
+        rules = parse_rules(cn if cn is not None else co, "test script COMPARE")
+        if co is not None and cn is not None and co != cn:
+            notes.append("the COMPARE rules differ between the OLD and NEW recordings; using the NEW ones")
+    if getattr(args, "rules", None):
+        rules = rules.merged(load_rules_file(args.rules))
+    return (rules if rules else None), notes
+
+
 def main(argv: list[str] | None = None) -> int:
     # Windows consoles / redirected output may not be UTF-8: never crash while printing
     for stream in (sys.stdout, sys.stderr):
@@ -199,9 +229,11 @@ def main(argv: list[str] | None = None) -> int:
                 "target_field": args.target_field,
             }
             old_recs = load_outputs(args.old, **kw)
+            new_recs = load_outputs(args.new, **kw)
+            rules, rule_notes = _resolve_rules(args, args.old, args.new)
             res = compare_outputs(
                 old_recs,
-                load_outputs(args.new, **kw),
+                new_recs,
                 args.max_change_rate,
                 mode=args.mode,
                 rtol=args.rtol,
@@ -212,11 +244,17 @@ def main(argv: list[str] | None = None) -> int:
                 accuracy_margin=args.margin,
                 max_slowdown=args.max_slowdown,
                 baseline=load_outputs(args.baseline, **kw) if args.baseline else None,
+                rules=rules,
             )
             rv = None
             if not args.no_review:
                 rv = build_review(res, old_recs, args.old, args.new, load_meta(args.old),
-                                  load_meta(args.new), small_change=args.small_change)
+                                  load_meta(args.new), small_change=args.small_change,
+                                  new=new_recs, rtol=args.rtol, atol=args.atol,
+                                  baseline_path=args.baseline)
+                rv.env_notes += rule_notes
+                if args.rules:
+                    rv.inspect_cmd = rv.inspect_cmd.replace(" --case ", f' --rules "{args.rules}" --case ')
             if args.format == "json":
                 print(agreement_to_json(res, rv))
             elif args.format == "markdown":
@@ -233,7 +271,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "show":
             print(show_case(load_outputs(args.old), load_outputs(args.new), args.case,
                             rtol=args.rtol, atol=args.atol, normalize_text=args.normalize_text,
-                            limit=args.limit))
+                            limit=args.limit,
+                            baseline=load_outputs(args.baseline) if args.baseline else None,
+                            rules=_resolve_rules(args, args.old, args.new)[0],
+                            small_change=args.small_change))
             return 0
 
         if args.cmd == "check":

@@ -61,6 +61,10 @@ class Finding:
     example_case: str | None = None
     example: str | None = None
     hints: list[str] = field(default_factory=list)
+    observed: list[str] = field(default_factory=list)   # 1. what is different in the output (facts)
+    cause: str | None = None                             # 2. likely cause (from diagnose)
+    cause_meaning: str | None = None
+    cause_kind: str | None = None
 
 
 @dataclass
@@ -70,6 +74,8 @@ class Review:
     findings: list[Finding] = field(default_factory=list)
     next_steps: list[str] = field(default_factory=list)
     inspect_cmd: str = "swapsafe show OLD NEW --case CASE_ID"
+    baseline_path: str | None = None
+    rules: list[dict] = field(default_factory=list)   # comparison rules used, with accepted changes
 
 
 # ----------------------------------------------------------------- environment
@@ -241,9 +247,16 @@ def build_review(
     meta_old: dict | None = None,
     meta_new: dict | None = None,
     small_change: float = 0.02,
+    new: list[OutputRecord] | None = None,
+    rtol: float = 1e-4,
+    atol: float = 1e-5,
+    baseline_path: str | None = None,
 ) -> Review:
     rv = Review()
-    rv.inspect_cmd = f'swapsafe show "{old_path}" "{new_path}" --case '
+    tol = (f" --rtol {rtol:g}" if rtol != 1e-4 else "") + (f" --atol {atol:g}" if atol != 1e-5 else "")
+    rv.inspect_cmd = f'swapsafe show "{old_path}" "{new_path}"{tol} --case '
+    rv.baseline_path = baseline_path
+    rv.rules = list(a.rules_used)
     rv.env, rv.env_notes = environment_changes(meta_old, meta_new)
     old_by_id = {r.case_id: r for r in old}
     group_total = {g["group"]: g["cases"] for g in a.groups}
@@ -273,6 +286,9 @@ def build_review(
         f.max_rel = max(rl) if rl else None
         f.example_case = chs[0].case_id
         f.example = chs[0].summary or f"{chs[0].old!r} -> {chs[0].new!r}"
+        if sev != "NOISE":
+            _explain(f, chs, old_by_id, {r.case_id: r for r in new} if new else {}, rtol, atol,
+                     small_change, a.baseline_used)
         # hints
         if f.group_total:
             if len(chs) == f.group_total and f.group_total > 1:
@@ -286,7 +302,11 @@ def build_review(
             w = warned[0]
             f.hints.append(f"the OLD version warned: {w.get('category')}: {_cut(w.get('message', ''), 100)}")
         if sev == "PRECISION" and f.max_abs_diff is not None:
-            f.hints.append(f"rounding-size difference; to accept it rerun with --atol {_nice_up(f.max_abs_diff)}")
+            if f.cause_kind == "formula":
+                f.hints.append("small, but NOT rounding: accept it only if the different definition is fine "
+                               f"for you (e.g. --rtol {_nice_up(f.max_rel or 0)})")
+            else:
+                f.hints.append(f"rounding-size difference; to accept it rerun with --atol {_nice_up(f.max_abs_diff)}")
         if sev == "BEHAVIOUR" and f.max_rel is not None and f.max_rel > 0.25:
             f.hints.append("LARGE difference (more than 25% of the value range): check correctness, not rounding")
         if sev == "NOISE":
@@ -299,8 +319,99 @@ def build_review(
         rv.findings.append(f)
 
     rv.findings.sort(key=lambda f: (ORDER.index(f.severity), -len(f.cases), f.group))
+    by_group: dict[str, list[Finding]] = {}
+    for f in rv.findings:
+        if f.severity != "NOISE":
+            by_group.setdefault(f.group, []).append(f)
+    for fs in by_group.values():
+        if len(fs) > 1 and fs[0].group != "(output)":
+            total = fs[0].group_total
+            if total and sum(len(f.cases) for f in fs) == total:
+                for f in fs:  # all inputs changed, only split by size: "only k of n" would mislead
+                    f.hints = [h for h in f.hints if not h.startswith("only ")]
+                    f.hints.insert(0, f"all {total} inputs of '{f.group}' changed (split by size of change)")
+            for f in fs:
+                other = ", ".join(sorted({g.severity for g in fs if g is not f}))
+                f.hints.append(f"'{f.group}' also has {other} changes - probably the same cause")
     rv.next_steps = _next_steps(a, rv)
     return rv
+
+
+def _first_array_diff(ch: ChangedCase):
+    for d in ch.diffs or []:
+        if d.kind == "value" and isinstance(d.old, str) and d.old.endswith("array values differ"):
+            return d
+    return None
+
+
+def _explain(f: Finding, chs: list[ChangedCase], old_by_id: dict, new_by_id: dict,
+             rtol: float, atol: float, small_change: float, has_baseline: bool) -> None:
+    """Fill f.observed (facts) and f.cause (likely cause) - facts first, interpretation second."""
+    from .diagnose import array_facts, diagnose
+    from .show import get_path
+
+    facts, kinds, diags = [], {}, {}
+    for ch in chs[:200]:
+        d = _first_array_diff(ch)
+        ro, rn = old_by_id.get(ch.case_id), new_by_id.get(ch.case_id)
+        if d is None or ro is None or rn is None:
+            continue
+        try:
+            va, vb = get_path(ro.value, d.path), get_path(rn.value, d.path)
+        except (KeyError, IndexError, TypeError):
+            continue
+        if not (isinstance(va, dict) and "__ndarray__" in va and isinstance(vb, dict) and "__ndarray__" in vb):
+            continue
+        import numpy as np
+        xa, xb = np.asarray(va["__ndarray__"], dtype=float), np.asarray(vb["__ndarray__"], dtype=float)
+        if xa.shape != xb.shape:
+            continue
+        fa = array_facts(xa, xb, rtol, atol, str(va.get("dtype") or ""))
+        dg = diagnose(fa, small_change, _nice_up(fa.max_abs) if fa.max_abs else None, has_baseline)
+        facts.append(fa)
+        if dg:
+            kinds[dg.kind] = kinds.get(dg.kind, 0) + 1
+            diags.setdefault(dg.kind, dg)
+    if facts:
+        n = sum(x.n for x in facts)
+        bad = sum(x.n_bad for x in facts)
+        mx = max(facts, key=lambda x: x.max_abs)
+        line = (f"output: {bad / max(n, 1):.1%} of values differ"
+                + (f" (all {len(facts)} cases together)" if len(facts) > 1 else "")
+                + f"; largest {mx.max_abs:g} = {mx.rel_max:.1%} of the value range")
+        ones = [x for x in facts if x.integer and x.hist and x.hist[0][0] == "1"]
+        if ones and len(ones) == len(facts):
+            c1 = sum(dict(x.hist).get("1", 0) for x in facts)
+            line += f"; {c1 / max(bad, 1):.0%} are 1 level"
+        up = sum(x.n_up for x in facts)
+        dn = sum(x.n_down for x in facts)
+        if up + dn:
+            line += ("; no direction" if max(up, dn) / (up + dn) < 0.6
+                     else f"; mostly {'higher' if up > dn else 'lower'} in NEW")
+        f.observed.append(line)
+        if kinds:
+            k = max(kinds, key=kinds.get)
+            dg = diags[k]
+            f.cause = f"{dg.cause} ({kinds[k]} of {len(facts)} case{'s' if len(facts) != 1 else ''})"
+            f.cause_meaning = dg.meaning
+            f.cause_kind = dg.kind
+            if dg.kind not in ("rounding", "rounding_bias") and dg.todo:
+                f.hints.append(dg.todo[0])
+        return
+    # plain numbers: rounding, scale, offset or a different formula?
+    from .diagnose import scalar_cause
+    pairs = [(d.old, d.new) for ch in chs for d in (ch.diffs or []) if d.kind == "value"]
+    if not pairs:
+        pairs = [(ch.old, ch.new) for ch in chs]
+    dg = scalar_cause(pairs, small_change)
+    if dg is not None:
+        f.cause, f.cause_meaning, f.cause_kind = dg.cause, dg.meaning, dg.kind
+    # non-array findings: show one concrete example of the output difference
+    for ch in chs:
+        for d in ch.diffs or []:
+            if d.short() not in f.title:
+                f.observed.append(f"e.g. {ch.case_id}: {_cut(d.short(), 110)}")
+            return
 
 
 def _next_steps(a: AgreementResult, rv: Review) -> list[str]:
@@ -310,6 +421,13 @@ def _next_steps(a: AgreementResult, rv: Review) -> list[str]:
         sev_count[f.severity] = sev_count.get(f.severity, 0) + len(f.cases)
     if any("DIFFERENT between the two recordings" in n for n in rv.env_notes):
         steps.append("Re-record old and new with the SAME test script; otherwise the comparison is not valid.")
+    for r in rv.rules:
+        if r["cases"] == 0:
+            steps.append(f"Your rule '{r['pattern']}' matched no case: fix the pattern or remove the rule.")
+    acc = len(a.accepted_by_rules)
+    if acc:
+        steps.append(f"Your rules accepted {acc} change(s). Check that every rule still has a good reason; "
+                     "--no-rules shows everything they hide.")
     if sev_count.get("BREAKING"):
         steps.append(f"Fix or consciously accept the {sev_count['BREAKING']} BREAKING case(s) first; "
                      "they can make code that uses these outputs fail.")
@@ -321,7 +439,12 @@ def _next_steps(a: AgreementResult, rv: Review) -> list[str]:
         steps.append(f"Inspect an example of the top finding: {rv.inspect_cmd}{_quote(top.example_case)}")
     if sev_count and set(sev_count) <= {"PRECISION", "NOISE", "ADDED"} and sev_count.get("PRECISION"):
         worst = max((f.max_abs_diff or 0) for f in rv.findings if f.severity == "PRECISION")
-        steps.append(f"Only small number differences: if they are acceptable, rerun with --atol {_nice_up(worst)}.")
+        if any(f.cause_kind == "formula" for f in rv.findings if f.severity == "PRECISION"):
+            steps.append("Only small number differences, but some come from a different formula or default, "
+                         "not rounding: compare the definitions before you accept them.")
+        else:
+            steps.append(f"Only small number differences: if they are acceptable, rerun with --atol {_nice_up(worst)} "
+                         "(or put the tolerance for just these cases into COMPARE in your test script).")
     if not a.baseline_used and a.n_changed:
         steps.append("Rule out noise: record the OLD version a second time and add --baseline <file>; "
                      "non-deterministic code can look like a change.")
@@ -356,6 +479,29 @@ def _quote(s: str | None) -> str:
 # ----------------------------------------------------------------- rendering
 
 
+def rules_lines(rules: list[dict]) -> list[str]:
+    """How your comparison rules were used - accepted changes stay visible."""
+    if not rules:
+        return []
+    src = sorted({r["source"] for r in rules if r.get("source")})
+    L = [f"Your comparison rules ({', '.join(src)}):"]
+    w = min(max(len(r["pattern"]) for r in rules), 24)
+    for r in rules:
+        if r["cases"] == 0:
+            use = "matched NO case - check the pattern (typo?)"
+        elif r["options"] == "skip":
+            use = f"{r['cases']} case(s) SKIPPED (not compared)"
+        else:
+            use = f"{r['cases']} case(s)"
+            if r["accepted"]:
+                mx = f", max |diff| {r['accepted_max']:.3g}" if r.get("accepted_max") is not None else ""
+                use += f", ACCEPTED {r['accepted']} change(s) that the default rules would report{mx}"
+        L.append(f"  {r['pattern']:<{w}}  {r['options']}  -> {use}")
+        if r.get("reason"):
+            L.append(f"  {'':<{w}}  reason: {r['reason']}")
+    return L
+
+
 def review_to_text(rv: Review, a: AgreementResult, verdict_line: str) -> str:
     L = ["=" * 78, "REVIEW SUMMARY", "=" * 78]
     if rv.env:
@@ -378,6 +524,8 @@ def review_to_text(rv: Review, a: AgreementResult, verdict_line: str) -> str:
         L.append(f"Inspect any case:  {rv.inspect_cmd}<case id>")
     if a.baseline_used:
         L.append(f"  (noise baseline used: {len(a.unstable_ids)} unstable case(s) left out of the verdict)")
+    if rv.rules:
+        L += [""] + rules_lines(rv.rules)
     if rv.findings:
         L += ["", "Findings (most important first):"]
         for f in rv.findings:
@@ -389,9 +537,18 @@ def review_to_text(rv: Review, a: AgreementResult, verdict_line: str) -> str:
             if not f.group_total:  # name the affected cases
                 names = ", ".join(f.cases[:4]) + (f", ... (+{len(f.cases) - 4})" if len(f.cases) > 4 else "")
                 L.append(f"  {'':<11} cases: {names}")
+            for o in f.observed:
+                L.append(f"  {'':<11} {o}")
+            if f.cause:
+                L.append(f"  {'':<11} likely cause: {f.cause}")
+                if f.cause_meaning:
+                    import textwrap
+                    for i, part in enumerate(textwrap.wrap(f.cause_meaning, 64)):
+                        L.append(f"  {'':<11}   {'why: ' if i == 0 else '     '}{part}")
             for h in f.hints:
                 L.append(f"  {'':<11} - {h}")
-            L.append(f"  {'':<11} inspect: --case {_quote(f.example_case)}")
+            extra = f' --baseline "{rv.baseline_path}"' if f.severity == "NOISE" and rv.baseline_path else ""
+            L.append(f"  {'':<11} inspect: --case {_quote(f.example_case)}{extra}")
         L.append("")
         L.append("  Severity: " + "; ".join(f"{s} = {MEANING[s]}" for s in ORDER
                                            if any(f.severity == s for f in rv.findings)))
@@ -418,6 +575,14 @@ def review_to_markdown(rv: Review) -> str:
                 for c in changed]
         out.append("")
     out += [f"> {_md(n)}" for n in rv.env_notes]
+    if rv.rules:
+        out += ["", "**Your comparison rules**", "", "| Cases | Rule | Used on | Accepted changes | Reason |",
+                "|---|---|---|---|---|"]
+        for r in rv.rules:
+            acc = (f"{r['accepted']} (max \\|diff\\| {r['accepted_max']:.3g})"
+                   if r["accepted"] and r.get("accepted_max") is not None else str(r["accepted"]))
+            used = "**no case - typo?**" if r["cases"] == 0 else str(r["cases"])
+            out.append(f"| `{_md(r['pattern'])}` | {_md(r['options'])} | {used} | {acc} | {_md(r.get('reason') or '')} |")
     if rv.findings:
         out += ["", "**Findings**", "", "| | Severity | What | Cases |", "|---|---|---|---|"]
         for f in rv.findings:

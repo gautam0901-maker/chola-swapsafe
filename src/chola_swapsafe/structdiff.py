@@ -104,10 +104,23 @@ def diff_values(
     normalize_text: bool = False,
     path: str = "",
     tally: Tally | None = None,
+    rule: Any = None,
 ) -> list[Diff]:
+    """``rule``: a ``rules.CaseRule`` (per-case tolerance, ignored / unordered fields)."""
     out: list[Diff] = []
-    _walk(a, b, path, out, rtol, atol, normalize_text, tally)
+    if rule is not None:
+        rtol, atol, normalize_text = rule.rtol, rule.atol, rule.normalize_text
+    _walk(a, b, path, out, rtol, atol, normalize_text, tally, rule)
     return out
+
+
+def _sort_rows(arr: dict) -> dict:
+    x = np.asarray(arr["__ndarray__"])
+    if x.ndim == 0 or x.shape[0] < 2:
+        return arr
+    flat = np.round(x.reshape(x.shape[0], -1).astype(float), 6)
+    order = np.lexsort(flat.T[::-1])
+    return {**arr, "__ndarray__": x[order].tolist()}
 
 
 def _leaf(tally: Tally | None, path: str, changed: bool, n: int = 1, n_changed: int | None = None) -> None:
@@ -118,7 +131,17 @@ def _leaf(tally: Tally | None, path: str, changed: bool, n: int = 1, n_changed: 
     tally.changed[g] += (n_changed if n_changed is not None else int(changed))
 
 
-def _walk(a, b, path, out, rtol, atol, norm, tally) -> None:
+def _walk(a, b, path, out, rtol, atol, norm, tally, rule=None) -> None:
+    if rule is not None:
+        if rule.is_ignored(path):
+            return
+        rtol, atol = rule.tol(path, rtol, atol)
+        if rule.is_unordered(path):
+            if isinstance(a, list) and isinstance(b, list):
+                from .rules import canonical_sort
+                a, b = canonical_sort(a), canonical_sort(b)
+            elif _kind(a) == _kind(b) == "array" and "__ndarray__" in a and "__ndarray__" in b:
+                a, b = _sort_rows(a), _sort_rows(b)
     ka, kb = _kind(a), _kind(b)
     if ka != kb:
         out.append(Diff(path, "type", ka, kb))
@@ -180,19 +203,26 @@ def _walk(a, b, path, out, rtol, atol, norm, tally) -> None:
         return
 
     if ka == "object":
-        for k in a.keys() - b.keys():
-            out.append(Diff(f"{path}.{k}" if path else k, "removed", a[k], None))
-        for k in b.keys() - a.keys():
-            out.append(Diff(f"{path}.{k}" if path else k, "added", None, b[k]))
+        def _skip(k: str) -> bool:
+            return rule is not None and rule.is_ignored(f"{path}.{k}" if path else k)
+
+        for k in sorted(a.keys() - b.keys()):
+            if not _skip(k):
+                out.append(Diff(f"{path}.{k}" if path else k, "removed", a[k], None))
+        for k in sorted(b.keys() - a.keys()):
+            if not _skip(k):
+                out.append(Diff(f"{path}.{k}" if path else k, "added", None, b[k]))
         for k in sorted(a.keys() & b.keys()):
-            _walk(a[k], b[k], f"{path}.{k}" if path else k, out, rtol, atol, norm, tally)
+            if rule is not None and rule.is_ignored(f"{path}.{k}" if path else k):
+                continue
+            _walk(a[k], b[k], f"{path}.{k}" if path else k, out, rtol, atol, norm, tally, rule)
         return
 
     if ka == "list":
         if len(a) != len(b):
             out.append(Diff(path, "length", len(a), len(b), float(len(b) - len(a))))
         for i in range(min(len(a), len(b))):
-            _walk(a[i], b[i], f"{path}[{i}]", out, rtol, atol, norm, tally)
+            _walk(a[i], b[i], f"{path}[{i}]", out, rtol, atol, norm, tally, rule)
         return
 
     same = a == b

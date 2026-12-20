@@ -1,0 +1,45 @@
+{
+  "harness": "harness.py",
+  "harness_sha256": "7c52ed2f57fe8dcd859bd4729b2623eb240d21a11bb4afa2c0fdff3e36cc3d9a",
+  "cases": 20,
+  "errors": 0,
+  "repeat": 1,
+  "total_seconds": 0.001,
+  "environment": {
+    "swapsafe": "0.2.1.dev0",
+    "python": "3.13.18",
+    "implementation": "CPython",
+    "platform": "Linux-6.18.44-fc-v3140-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "packages": {
+      "numpy": "2.5.3"
+    },
+    "package_urls": {
+      "numpy": {
+        "homepage": "https://numpy.org",
+        "documentation": "https://numpy.org/doc/",
+        "source": "https://github.com/numpy/numpy",
+        "download": "https://pypi.org/project/numpy/#files",
+        "tracker": "https://github.com/numpy/numpy/issues",
+        "release notes": "https://numpy.org/doc/stable/release"
+      }
+    },
+    "recorded_at": "2026-12-20T11:56:34Z"
+  },
+  "compare_rules": {
+    "*": {
+      "rtol": 1e-09,
+      "atol": 1e-09,
+      "ignore": [
+        "elapsed_ms"
+      ],
+      "reason": "different summation order; timing is not a result"
+    },
+    "mode/*": {
+      "unordered": [
+        "modes"
+      ],
+      "reason": "order of tied modes does not matter"
+    }
+  }
+}

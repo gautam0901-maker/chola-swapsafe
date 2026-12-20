@@ -99,7 +99,8 @@ reviewer who has to make a decision:
 | What changed, most important first? | **findings by severity**: BREAKING (crash, missing field, structure) → BEHAVIOUR → TYPE → PRECISION (rounding) → ADDED → FIXED → NOISE |
 | Why might it have changed? | hints: *the old version warned about this*, *all inputs affected → systematic*, *only some → depends on the data*, *difference is 1.6% of the range → rounding*, *non-deterministic* |
 | Is it real or just noise? | `--baseline old_again.jsonl`: cases that change even between two runs of the OLD version are marked NOISE and left out of the verdict |
-| Can I see it myself? | `swapsafe show OLD NEW --case ID`: both sides, every difference, and for arrays where the largest difference is, the first differing positions and the size distribution |
+| What does the output difference look like, and why? | each finding first states the **output difference** (share of values, size, direction), then the **likely cause** with its evidence (see below) |
+| Can I see it myself? | `swapsafe show OLD NEW --case ID`: **1. output difference → 2. what changed (likely cause + evidence) → 3. what to do**, then details |
 | What do I do now? | **next steps**: what to fix first, which release notes to read, which case to inspect, which `--atol` would accept rounding |
 
 The text report is plain ASCII (safe on every terminal); `--format markdown` gives the same review as
@@ -119,6 +120,8 @@ What was switched:
 
 Findings (most important first):
   [PRECISION] warp_affine: small number differences (max |diff| 4 = 1.6% of the value range)  (8 of 8 cases)
+              output: 12.0% of values differ (all 8 cases together); largest 4 = 1.6% of the value range; 88% are 1 level; no direction
+              likely cause: same algorithm, slightly different arithmetic (8 of 8 cases)
               - all 8 inputs of 'warp_affine' are affected -> systematic change (implementation, ...)
               - rounding-size difference; to accept it rerun with --atol 4
   [PRECISION] warp_perspective: small number differences (max |diff| 4 = 1.6% of the value range)  (8 of 8 cases)
@@ -135,11 +138,54 @@ is bit-identical; only the two warp functions moved pixels, by up to 4 grey leve
 
 ```text
 $ swapsafe show cv_4.14.jsonl cv_5.1.jsonl --case warp_affine/synthetic0 --atol 0
-  - (output): 1521 of 12288 array values differ, max |diff| 4
-    largest difference at (8, 54, 0): old 201 -> new 205
-    size of differences: |d|=1: 1322, |d|=2: 143, |d|=3: 49, |d|=4: 7
-    rows affected: 64 of 64 (0..63)
+Output: 64x64x3 uint8 image in both versions
+
+1. OUTPUT DIFFERENCE   (tolerance: rtol=0.0001, atol=0)
+  1521 of 12288 values differ (12.4%); 10767 are identical
+  size of the differences: 1 level: 1322 (87%), 2 levels: 143 (9%), 3 levels: 49 (3%), 4 levels: 7 (<1%)
+  largest difference: 4 = 1.6% of the value range (0..255 for uint8), at row 8, col 54, channel 0: old 201 -> new 205
+  direction: new higher 724, new lower 797 (mean change -0.0506) -> no direction: about as many values went up as down
+  where: 64 of 64 rows, 64 of 64 columns, per channel 463/487/571; spread over the whole output
+
+2. WHAT CHANGED (likely cause - check the evidence)
+  SAME ALGORITHM, SLIGHTLY DIFFERENT ARITHMETIC
+  meaning: typical when a function is re-implemented or optimised (vectorised / SIMD code, fixed-point
+  instead of float, different order of additions) or built with another compiler or for another CPU;
+  for an image, 4 of 255 levels is not visible
+  evidence:
+    - largest difference is 1.6% of the value range
+    - 87% of differences are exactly 1 level
+    - spread over the whole output, not in one region
+    - no direction (about as many up as down)
+
+3. WHAT TO DO
+  - accept it: rerun with --atol 4
+  - if you need bit-identical results across versions, pin the version (or check if the library has a bit-exact mode)
 ```
+
+### How the likely cause is found (no machine learning)
+
+The cause comes from a few deterministic checks on the differences, and every conclusion is printed
+with the numbers it is based on, so you can check it. It is always a *likely* cause.
+
+| Pattern in the output difference | Likely cause |
+|---|---|
+| tiny (<= `--small-change` of the range), mostly 1 level, no direction, everywhere | same algorithm, different arithmetic (SIMD / fixed-point / compiler) |
+| tiny but mostly in one direction | rounding rule changed (truncate vs round); can add up over many steps |
+| NEW = OLD moved by one row/column | coordinate convention changed (pixel centre, anchor) |
+| only within 2 positions of the edge | border handling changed |
+| every value +k, or every value x c | changed default offset / zero point, or normalisation / units |
+| large, inside one region | input-specific behaviour change (edge case, threshold) |
+| large, everywhere | algorithm, weights or default parameters changed |
+| NaN appear / disappear | numerical problem or changed missing-value handling |
+| the OLD version warned | announced change: the release notes describe it |
+| also changes between two runs of OLD (`--baseline`) | non-determinism, not the update |
+
+Honest limit: from one recording per version, non-determinism looks like a real change. On the OpenCV
+data above, CLAHE without a baseline is diagnosed as "a large change in one region" (a full-width band
+of rows, which is how multi-threaded code splits an image). The report therefore says *"rule out
+non-determinism first: record the OLD version a second time and add --baseline"* for every cause that is
+not rounding.
 
 ### Let swapsafe write the test script
 
@@ -155,6 +201,63 @@ numerics, not real behaviour.
 
 `record` saves the output, any crash (exception type and message), warnings, and timing for every
 case, plus the Python and package versions (`PACKAGES = [...]` in the harness) in `*.meta.json`.
+
+### Your own test cases, your own rules
+
+swapsafe has no built-in test suite: **you** decide what to test (`cases()`: your images, data,
+prompts, files) and how to call it (`run(x)`: any package, model, function or command line). The
+same test script works for:
+
+- **one package, two versions**: record it in two environments (e.g. OpenCV 4.14 vs 5.1)
+- **two different packages** for the same job: choose the backend with an environment variable
+  (or write two scripts with the same case ids), e.g. OpenCV vs Pillow, onnxruntime vs TFLite
+- **two models / precisions**: FP32 vs INT8, model A vs model B
+
+One global `--atol` rarely fits a whole test suite. `COMPARE` in the test script says, per case,
+what counts as "the same". `record` saves it with the results, so `diff` applies it automatically:
+
+```python
+COMPARE = {
+    "*":         {"ignore": ["elapsed_ms"], "reason": "timing is not a result"},
+    "warp_*":    {"atol": 4, "reason": "new SIMD warp code; 4 grey levels are invisible for us"},
+    "kmeans/*":  {"unordered": ["centers"], "fields": {"centers[*][*]": {"atol": 0.2}}},
+    "legacy/*":  {"skip": True, "reason": "we no longer use this"},
+}
+```
+
+Options: `atol`, `rtol`, `fields` (per-field tolerance), `ignore`, `unordered` (order of a list or
+of array rows does not matter), `normalize_text`, `skip`, `reason`. The same rules can come from a
+file: `swapsafe diff old new --rules rules.toml` (`[rules."warp_*"]` tables). `--no-rules` shows
+everything without them.
+
+**Rules never hide anything silently.** The report lists every rule, how many cases it matched,
+and how many changes it ACCEPTED (changes the default comparison would report), and it flags rules
+that match no case (a typo in a pattern).
+
+Example: `examples/two_packages/`: "can I replace Python's `statistics` module with NumPy?"
+
+```text
+$ swapsafe diff stats_stdlib.jsonl stats_numpy.jsonl --max-change-rate 0.01
+VERDICT: CHANGED - too many outputs differ - 6 of 20 outputs changed (30.00%, 95% CI [11.89%, 54.28%])
+
+Your comparison rules (test script COMPARE):
+  *       atol=1e-09; rtol=1e-09; ignore elapsed_ms  -> 20 case(s), ACCEPTED 4 change(s) ...
+  mode/*  any order: modes  -> 4 case(s), ACCEPTED 4 change(s) ...
+
+Findings (most important first):
+  [BEHAVIOUR] stdev: results changed (max |diff| 0.309 = 13.4% of the value range)  (2 of 4 cases)
+              e.g. stdev/small_ints: (output): 3.2219485379118615 -> 3.112698007981001
+              likely cause: a different formula or default setting (not rounding)
+                why: e.g. sample vs population formula (n-1 vs n), a different
+                     interpolation / quantile method, different default parameters ...
+              - all 4 inputs of 'stdev' changed (split by size of change)
+  [BEHAVIOUR] quartiles: results changed ...
+```
+
+That is exactly the difference: `statistics.stdev` divides by n-1, NumPy's `std()` by n by default,
+and the two quartile methods differ. Note that a 0.25% difference in float64 is reported as *not
+rounding*: real floating-point rounding is around 1e-16, so swapsafe does not suggest simply raising
+`--atol` for it.
 
 ---
 
@@ -189,6 +292,8 @@ swapsafe diff old.jsonl new.jsonl --max-change-rate 0.01 [--mode ...] [--max-slo
 * `--baseline old_again.jsonl` (a second recording of the old version) separates real changes
   from non-determinism.
 * `--small-change 0.02` sets what counts as PRECISION (≤ 2% of the value range) vs BEHAVIOUR.
+* `COMPARE` in the test script (saved by `record`) and `--rules rules.toml` set tolerances, ignored
+  fields, order-independent lists and skipped cases per case; `--no-rules` switches them off.
 * `--max-slowdown 1.2` also fails the check if the new version is more than 20% slower
   (paired geometric-mean time ratio with a 95% interval).
 * If both files contain a `target`, `--margin` also checks accuracy.
@@ -312,7 +417,8 @@ point estimates, interval limits within 0.0003.
 - [x] v0.2: `diff` (output agreement), accuracy against targets
 - [x] v0.2.1: `record`, `init`, structured "what changed" diff, crashes, warnings, speed,
       `--aggregate pooled`, `check` (several metrics), review summary with severities, hints and
-      next steps, noise baseline, `show`
+      next steps, noise baseline, `show` (output difference -> likely cause -> what to do),
+      per-case comparison rules (`COMPARE` in the test script / `--rules`)
 - [ ] v0.3: `swapsafe run`: create the old/new environments automatically
       (`--old "onnxruntime==1.20" --new "onnxruntime==1.21"`) and compare in one command
 - [ ] Detection-aware diff (match boxes by IoU), GitHub Action + PR comment, pytest plugin

@@ -315,7 +315,7 @@ def test_groups_by_case_prefix_and_identical_note(capsys, tmp_path):
     old = [OutputRecord(f"{op}/img{i}", i) for op in ("resize", "warp", "blur") for i in range(5)]
     new = [OutputRecord(r.case_id, r.value + (1 if r.case_id.startswith("warp") else 0)) for r in old]
     r = compare_outputs(old, new, 0.5)
-    assert r.groups[0] == {"group": "warp", "cases": 5, "changed": 5}
+    assert r.groups[0] == {"group": "warp", "cases": 5, "changed": 5, "unstable": 0}
     assert {g["group"]: g["changed"] for g in r.groups} == {"warp": 5, "blur": 0, "resize": 0}
     same = compare_outputs(old, old, 0.5)
     from chola_swapsafe.report import agreement_to_text

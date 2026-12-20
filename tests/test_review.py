@@ -97,8 +97,9 @@ def test_show_case_array_details():
     old = [OutputRecord("x", {"img": to_jsonable(a)})]
     new = [OutputRecord("x", {"img": to_jsonable(b)})]
     text = show_case(old, new, "x", atol=0)
-    assert "largest difference at (1, 2): old 0 -> new 3" in text
-    assert "|d|=1: 1, |d|=3: 1" in text
+    assert "img:" in text
+    assert "at row 1, col 2: old 0 -> new 3" in text
+    assert "1 level: 1" in text and "3 levels: 1" in text
     with pytest.raises(ValueError, match="did you mean"):
         show_case(old, new, "xx")
     assert get_path({"a": [{"b": 5}]}, "a[0].b") == 5

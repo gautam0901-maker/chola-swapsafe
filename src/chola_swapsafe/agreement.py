@@ -123,6 +123,9 @@ class AgreementResult:
     warning_summary: list[dict] = field(default_factory=list)  # [{category, message, old, new}]
     baseline_used: bool = False
     unstable_ids: list[str] = field(default_factory=list)  # change between two OLD recordings
+    rules_used: list[dict] = field(default_factory=list)  # per-rule: cases, accepted changes
+    skipped_ids: list[str] = field(default_factory=list)  # left out by a 'skip' rule
+    accepted_by_rules: list[str] = field(default_factory=list)  # changed by default, same under the rules
     groups: list[dict] = field(default_factory=list)  # by case-id prefix before "/": [{group, cases, changed}]
     changed_with_old_warning: int = 0  # changed cases that had a warning in the OLD version
     warnings: list[str] = field(default_factory=list)
@@ -280,6 +283,27 @@ def speed_change(
     )
 
 
+def _credit_rules(cr, a, b, plain, rules, rtol, atol, normalize_text, rule_stats) -> None:
+    """A case changed under the default comparison but not under the rules: which rule(s)
+    accepted it? Leave each rule out in turn; the rules without which the case would still
+    change get the credit, together with the size of the differences they accept."""
+    from .rules import CaseRule
+    credited = False
+    for r in cr.rules:
+        rest = [x for x in cr.rules if x is not r]
+        without = diff_values(a, b, rule=CaseRule(rest, rtol, atol, normalize_text)) if rest else plain
+        if without:
+            credited = True
+            st = rule_stats[r.pattern]
+            st["accepted"] += 1
+            mx = [d.detail for d in without if d.kind == "value" and d.detail is not None]
+            if mx:
+                st["accepted_max"] = max(st["accepted_max"] or 0.0, max(mx))
+    if not credited:  # several rules each accept it on their own
+        for r in cr.rules:
+            rule_stats[r.pattern]["accepted"] += 1
+
+
 def compare_outputs(
     old: list[OutputRecord],
     new: list[OutputRecord],
@@ -294,6 +318,7 @@ def compare_outputs(
     accuracy_margin: float | None = None,
     max_slowdown: float | None = None,
     baseline: list[OutputRecord] | None = None,
+    rules: Any = None,
 ) -> AgreementResult:
     """``baseline``: a second recording of the OLD system. Cases whose output differs between
     the two old recordings are unstable (non-deterministic): they are listed separately and
@@ -304,6 +329,33 @@ def compare_outputs(
         raise ValueError("max_change_rate must be between 0 and 1 (e.g. 0.01 = 1%)")
 
     ids, o, w, only_old, only_new = _pair(old, new, allow_missing)
+    # per-case rules (COMPARE in the harness / --rules file)
+    case_rules: dict = {}
+    skipped: list[str] = []
+    if rules:
+        if mode not in ("auto", "structured"):
+            raise ValueError(f"comparison rules need --mode structured (or auto), not '{mode}'")
+        mode = "structured"
+        for c in ids:
+            cr = rules.for_case(c, rtol, atol, normalize_text)
+            if cr is None:
+                continue
+            if cr.skip:
+                skipped.append(c)
+            else:
+                case_rules[c] = cr
+        if skipped:
+            ids = [c for c in ids if c not in set(skipped)]
+            if not ids:
+                raise ValueError("every case is skipped by the comparison rules")
+    rule_stats = {r.pattern: {"pattern": r.pattern, "options": r.describe(), "reason": r.reason,
+                              "source": r.source, "cases": 0, "accepted": 0, "accepted_max": None}
+                  for r in (rules.rules if rules else [])}
+    accepted_cases: list[str] = []
+    for c in skipped:
+        for r in rules.rules:
+            if r.matches(c):
+                rule_stats[r.pattern]["cases"] += 1
     ok_ids = [c for c in ids if o[c].error is None and w[c].error is None]
 
     if mode == "auto":
@@ -329,6 +381,17 @@ def compare_outputs(
     per_case_diffs: list[list] = []
     tally = Tally()
 
+    # noise baseline first, so that unstable cases stay out of every count below
+    unstable: set[str] = set()
+    if baseline is not None:
+        base = compare_outputs(old, baseline, 0.5, mode=mode, rtol=rtol, atol=atol,
+                               normalize_text=normalize_text, allow_missing=True,
+                               confidence=confidence, rules=rules)
+        unstable = {ch.case_id for ch in base.changed} & set(ids)
+        if len(unstable) == len(ids):
+            raise ValueError("every case differs between the two OLD recordings (baseline); "
+                             "outputs are not deterministic, so nothing can be compared")
+
     for c in ids:
         eo, ew = o[c].error, w[c].error
         # --- crashes first
@@ -351,8 +414,19 @@ def compare_outputs(
 
         a, b = o[c].value, w[c].value
         if mode == "structured":
-            diffs = diff_values(a, b, rtol=rtol, atol=atol, normalize_text=normalize_text, tally=tally)
-            per_case_diffs.append(diffs)
+            noisy = c in unstable
+            cr = case_rules.get(c)
+            diffs = diff_values(a, b, rtol=rtol, atol=atol, normalize_text=normalize_text,
+                                tally=Tally() if noisy else tally, rule=cr)
+            if cr is not None:
+                for r in cr.rules:
+                    rule_stats[r.pattern]["cases"] += 1
+                plain = diff_values(a, b, rtol=rtol, atol=atol, normalize_text=normalize_text)
+                if plain and not diffs and not noisy:
+                    accepted_cases.append(c)
+                    _credit_rules(cr, a, b, plain, rules, rtol, atol, normalize_text, rule_stats)
+            if not noisy:
+                per_case_diffs.append(diffs)
             if diffs:
                 more = f" (+{len(diffs) - 1} more)" if len(diffs) > 1 else ""
                 rels = [d.rel for d in diffs if d.rel is not None]
@@ -412,18 +486,10 @@ def compare_outputs(
         return 3
     changed.sort(key=_rank)  # stable: case order is kept inside each group
 
-    unstable: set[str] = set()
-    if baseline is not None:
-        base = compare_outputs(old, baseline, 0.5, mode=mode, rtol=rtol, atol=atol,
-                               normalize_text=normalize_text, allow_missing=True,
-                               confidence=confidence)
-        unstable = {ch.case_id for ch in base.changed} & set(ids)
+    if unstable:
         for ch in changed:
             ch.unstable = ch.case_id in unstable
         changed.sort(key=lambda ch: ch.unstable)  # real changes first, noise last
-        if len(unstable) == len(ids):
-            raise ValueError("every case differs between the two OLD recordings (baseline); "
-                             "outputs are not deterministic, so nothing can be compared")
 
     n = len(ids) - len(unstable)
     k = sum(1 for ch in changed if not ch.unstable)
@@ -490,11 +556,12 @@ def compare_outputs(
         tot: dict = {}
         for c in ids:
             g = c.split("/", 1)[0]
-            t = tot.setdefault(g, [0, 0])
+            t = tot.setdefault(g, [0, 0, 0])
             t[0] += 1
             t[1] += c in changed_ids
+            t[2] += c in unstable
         if 1 < len(tot) < len(ids):
-            groups = [{"group": g, "cases": t[0], "changed": t[1]}
+            groups = [{"group": g, "cases": t[0], "changed": t[1], "unstable": t[2]}
                       for g, t in sorted(tot.items(), key=lambda kv: (-kv[1][1] / kv[1][0], kv[0]))]
 
     speed = speed_change([o[c].time_ms for c in ok_ids], [w[c].time_ms for c in ok_ids],
@@ -535,6 +602,9 @@ def compare_outputs(
         groups=groups,
         baseline_used=baseline is not None,
         unstable_ids=sorted(unstable),
+        rules_used=list(rule_stats.values()),
+        skipped_ids=skipped,
+        accepted_by_rules=accepted_cases,
         warnings=warnings,
     )
 
