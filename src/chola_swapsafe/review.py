@@ -1,0 +1,435 @@
+"""Turn a comparison into a review a developer can act on.
+
+A reviewer needs four things (and not a data dump):
+  1. WHAT was switched     - package versions (major/minor/patch), Python, platform, build
+  2. WHAT changed, ranked  - findings by severity, each with an example and a command to inspect it
+  3. WHY it may have changed - hints: warnings the old version gave, systematic vs input-dependent,
+                             rounding-size vs large differences, non-determinism
+  4. WHAT to do next       - release notes to read, cases to inspect, noise to rule out
+
+Severity classes (most important first):
+  BREAKING   crash, missing field, different structure (list length, shape, type)
+  BEHAVIOUR  same structure, different results
+  TYPE       same values, different type/dtype (e.g. object -> str, float64 -> float32)
+  PRECISION  small numeric differences (<= small_change of the value range): rounding, SIMD, compiler
+  ADDED      new extra output fields (usually safe)
+  FIXED      the old version crashed, the new one works
+  NOISE      also changes between two runs of the OLD version (non-deterministic)
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from .agreement import AgreementResult, ChangedCase, OutputRecord
+from .structdiff import generic
+
+ORDER = ["BREAKING", "BEHAVIOUR", "TYPE", "PRECISION", "ADDED", "FIXED", "NOISE"]
+MEANING = {
+    "BREAKING": "can break code that uses the output (crash, missing field, different structure)",
+    "BEHAVIOUR": "same structure, different results",
+    "TYPE": "same values, different data type",
+    "PRECISION": "small number differences (rounding / precision)",
+    "ADDED": "new extra output (usually safe)",
+    "FIXED": "the old version crashed, the new one works",
+    "NOISE": "also changes WITHOUT the update (non-deterministic)",
+}
+_TYPE_FIELD = re.compile(r"(^|[.\]])(dtype|dtypes|type)(\.|\[|$)", re.IGNORECASE)
+
+
+@dataclass
+class EnvChange:
+    what: str
+    old: Any
+    new: Any
+    kind: str  # MAJOR / minor / patch / build / changed / added / removed / same
+    link: str | None = None
+
+
+@dataclass
+class Finding:
+    severity: str
+    group: str
+    title: str
+    cases: list[str]
+    group_total: int | None = None
+    max_abs_diff: float | None = None
+    max_rel: float | None = None
+    example_case: str | None = None
+    example: str | None = None
+    hints: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Review:
+    env: list[EnvChange] = field(default_factory=list)
+    env_notes: list[str] = field(default_factory=list)
+    findings: list[Finding] = field(default_factory=list)
+    next_steps: list[str] = field(default_factory=list)
+    inspect_cmd: str = "swapsafe show OLD NEW --case CASE_ID"
+
+
+# ----------------------------------------------------------------- environment
+
+
+def _release(v: str) -> tuple[list[int], str, str]:
+    public, _, local = str(v).partition("+")
+    nums = [int(x) for x in re.findall(r"\d+", public)[:3]]
+    return nums + [0] * (3 - len(nums)), public, local
+
+
+def bump_kind(old: str | None, new: str | None) -> str:
+    if old is None and new is not None:
+        return "added"
+    if new is None and old is not None:
+        return "removed"
+    if old == new:
+        return "same"
+    (ro, po, lo), (rn, pn, ln) = _release(old), _release(new)
+    if ro[0] != rn[0]:
+        return "MAJOR"
+    if ro[1] != rn[1]:
+        return "minor"
+    if ro[2] != rn[2]:
+        return "patch"
+    if po != pn:
+        return "build"  # e.g. 4.14.0.94 vs 4.14.0.95, or pre/post releases
+    return "build" if lo != ln else "same"
+
+
+def _changelog(name: str, version: str | None, meta: dict | None) -> str | None:
+    urls = ((meta or {}).get("environment", {}).get("package_urls") or {}).get(name) or {}
+    for key, url in urls.items():
+        if any(w in key.lower() for w in ("changelog", "release", "news", "changes", "whatsnew", "history")):
+            return url
+    return f"https://pypi.org/project/{name}/{version}/" if version else None
+
+
+def environment_changes(meta_old: dict | None, meta_new: dict | None) -> tuple[list[EnvChange], list[str]]:
+    if not meta_old and not meta_new:
+        return [], [("No .meta.json next to the files: record with `swapsafe record` to see what "
+                     "changed in the environment (package versions, Python, platform).")]
+    if not meta_old or not meta_new:
+        return [], ["Only one of the two files has a .meta.json; environment comparison skipped."]
+    eo, en = meta_old.get("environment", {}), meta_new.get("environment", {})
+    out: list[EnvChange] = []
+    for name in sorted(set(eo.get("packages", {})) | set(en.get("packages", {}))):
+        vo, vn = eo.get("packages", {}).get(name), en.get("packages", {}).get(name)
+        if vo is None and vn is None:
+            continue
+        kind = bump_kind(vo, vn)
+        out.append(EnvChange(name, vo, vn, kind, _changelog(name, vn, meta_new) if kind != "same" else None))
+    for key, label in (("python", "Python"), ("implementation", "Python implementation"),
+                       ("platform", "Platform"), ("machine", "CPU architecture")):
+        vo, vn = eo.get(key), en.get(key)
+        if vo != vn:
+            out.append(EnvChange(label, vo, vn, "changed"))
+    notes: list[str] = []
+    if meta_old.get("harness_sha256") and meta_old.get("harness_sha256") != meta_new.get("harness_sha256"):
+        notes.append("WARNING: the test script (harness) is DIFFERENT between the two recordings. "
+                     "Differences may come from the script, not from the update.")
+    io, inew = meta_old.get("info"), meta_new.get("info")
+    if isinstance(io, dict) and isinstance(inew, dict):
+        for key in sorted(set(io) | set(inew)):
+            a, b = io.get(key), inew.get(key)
+            if a == b:
+                continue
+            if isinstance(a, list) and isinstance(b, list):
+                boring = ("general configuration", "version control")
+                gone = [x for x in a if x not in b and not str(x).lower().startswith(boring)][:4]
+                new = [x for x in b if x not in a and not str(x).lower().startswith(boring)][:4]
+                if not gone and not new:
+                    continue
+                notes.append(f"info '{key}' differs: " + "; ".join(
+                    [f"old: {_cut(x)}" for x in gone] + [f"new: {_cut(x)}" for x in new]))
+            elif not isinstance(a, (list, dict)) and not isinstance(b, (list, dict)):
+                notes.append(f"info '{key}': {a} -> {b}")
+    if any(c.what in ("Platform", "CPU architecture") for c in out):
+        notes.append("Platform differs: small number differences between CPU types are normal "
+                     "(different SIMD/compiler code paths).")
+    return out, notes
+
+
+def _cut(x: Any, n: int = 90) -> str:
+    s = " ".join(str(x).split())
+    return s if len(s) <= n else s[: n - 3] + "..."
+
+
+# ----------------------------------------------------------------- findings
+
+
+def classify(ch: ChangedCase, small_change: float = 0.02) -> str:
+    if ch.unstable:
+        return "NOISE"
+    s = ch.summary or ""
+    if s.startswith(("NEW CRASH", "crash type")):
+        return "BREAKING"
+    if s.startswith("crash FIXED"):
+        return "FIXED"
+    if ch.diffs:
+        kinds = {d.kind for d in ch.diffs}
+        if kinds & {"type", "removed", "length", "shape"}:
+            return "BREAKING"
+        values = [d for d in ch.diffs if d.kind == "value"]
+        typeish = [d for d in values if _TYPE_FIELD.search(generic(d.path))]
+        other = [d for d in values if d not in typeish]
+        if other:
+            if all(d.rel is not None and d.rel <= small_change for d in other):
+                return "TYPE" if (typeish or "dtype" in kinds) else "PRECISION"
+            return "BEHAVIOUR"
+        if typeish or "dtype" in kinds:
+            return "TYPE"
+        if kinds <= {"added"}:
+            return "ADDED"
+        return "BEHAVIOUR"
+    if isinstance(ch.old, str) and ch.old.startswith("shape"):
+        return "BREAKING"
+    if ch.rel is not None and math.isfinite(ch.rel) and ch.rel <= small_change:
+        return "PRECISION"
+    return "BEHAVIOUR"
+
+
+def _group_key(ch: ChangedCase, severity: str, use_prefix: bool) -> str:
+    if severity in ("BREAKING", "FIXED") and ch.summary and "CRASH" in ch.summary.upper():
+        return ch.summary.split(":", 1)[0] + ":" + _cut(ch.summary.split(":", 1)[-1], 60)
+    if use_prefix:
+        return ch.case_id.split("/", 1)[0]
+    if ch.diffs:
+        first = next((d for d in ch.diffs if d.kind != "added"), ch.diffs[0])
+        return generic(first.path)
+    return "(output)"
+
+
+def _title(sev: str, chs: list[ChangedCase], group: str) -> str:
+    ex = chs[0]
+    if sev == "BREAKING" and ex.summary and "CRASH" in ex.summary.upper():
+        return ex.summary.replace("NEW CRASH ", "NEW CRASH: ")
+    if sev == "FIXED":
+        return ex.summary or "crash fixed"
+    if sev == "NOISE":
+        return "output changes even between two runs of the OLD version"
+    if ex.diffs:
+        kinds = sorted({d.kind for c in chs for d in c.diffs})
+        if sev == "BREAKING":
+            d = next(d for d in ex.diffs if d.kind in ("type", "removed", "length", "shape"))
+            return f"structure changed ({', '.join(k for k in kinds if k != 'value')}), e.g. {d.short()}"
+        if sev == "TYPE":
+            d = next((d for d in ex.diffs if d.kind == "dtype" or _TYPE_FIELD.search(generic(d.path))), ex.diffs[0])
+            return f"data type changed, e.g. {d.short()}"
+        if sev == "ADDED":
+            names = sorted({generic(d.path) for c in chs for d in c.diffs if d.kind == "added"})
+            return "new output field(s): " + ", ".join(names[:5])
+    rels = [c.rel for c in chs if c.rel is not None and math.isfinite(c.rel)]
+    mx = [c.max_abs_diff for c in chs if c.max_abs_diff is not None and math.isfinite(c.max_abs_diff)]
+    size = ""
+    if mx:
+        size = f" (max |diff| {max(mx):.3g}"
+        size += f" = {max(rels):.1%} of the value range)" if rels else ")"
+    if sev == "PRECISION":
+        return "small number differences" + size
+    return "results changed" + size
+
+
+def build_review(
+    a: AgreementResult,
+    old: list[OutputRecord],
+    old_path: str = "OLD",
+    new_path: str = "NEW",
+    meta_old: dict | None = None,
+    meta_new: dict | None = None,
+    small_change: float = 0.02,
+) -> Review:
+    rv = Review()
+    rv.inspect_cmd = f'swapsafe show "{old_path}" "{new_path}" --case '
+    rv.env, rv.env_notes = environment_changes(meta_old, meta_new)
+    old_by_id = {r.case_id: r for r in old}
+    group_total = {g["group"]: g["cases"] for g in a.groups}
+    use_prefix = bool(a.groups)
+
+    buckets: dict[tuple[str, str], list[ChangedCase]] = {}
+    for ch in a.changed:
+        if ch.unstable:
+            continue  # noise is reported from the baseline below
+        sev = classify(ch, small_change)
+        buckets.setdefault((sev, _group_key(ch, sev, use_prefix)), []).append(ch)
+    if a.unstable_ids:
+        by_id = {ch.case_id: ch for ch in a.changed}
+        for cid in a.unstable_ids:
+            ch = by_id.get(cid) or ChangedCase(cid, None, None, unstable=True)
+            key = cid.split("/", 1)[0] if use_prefix else "(output)"
+            buckets.setdefault(("NOISE", key), []).append(ch)
+
+    for (sev, group), chs in buckets.items():
+        f = Finding(sev, group, _title(sev, chs, group), [c.case_id for c in chs])
+        if f.title.startswith("NEW CRASH: "):
+            f.title = "NEW CRASH " + f.title[len("NEW CRASH: "):]
+        f.group_total = group_total.get(group) if use_prefix else None
+        mx = [c.max_abs_diff for c in chs if c.max_abs_diff is not None and math.isfinite(c.max_abs_diff)]
+        rl = [c.rel for c in chs if c.rel is not None and math.isfinite(c.rel)]
+        f.max_abs_diff = max(mx) if mx else None
+        f.max_rel = max(rl) if rl else None
+        f.example_case = chs[0].case_id
+        f.example = chs[0].summary or f"{chs[0].old!r} -> {chs[0].new!r}"
+        # hints
+        if f.group_total:
+            if len(chs) == f.group_total and f.group_total > 1:
+                f.hints.append(f"all {f.group_total} inputs of '{group}' are affected -> systematic change "
+                               "(implementation, default setting or precision changed)")
+            elif len(chs) < f.group_total:
+                f.hints.append(f"only {len(chs)} of {f.group_total} inputs affected -> depends on the input data")
+        warned = [w for c in chs for w in (old_by_id.get(c.case_id).warnings or [])
+                  if old_by_id.get(c.case_id) is not None and isinstance(w, dict)]
+        if warned:
+            w = warned[0]
+            f.hints.append(f"the OLD version warned: {w.get('category')}: {_cut(w.get('message', ''), 100)}")
+        if sev == "PRECISION" and f.max_abs_diff is not None:
+            f.hints.append(f"rounding-size difference; to accept it rerun with --atol {_nice_up(f.max_abs_diff)}")
+        if sev == "BEHAVIOUR" and f.max_rel is not None and f.max_rel > 0.25:
+            f.hints.append("LARGE difference (more than 25% of the value range): check correctness, not rounding")
+        if sev == "NOISE":
+            f.hints.append("non-deterministic: fix seeds / threads before trusting comparisons of these cases")
+        if sev == "TYPE":
+            f.hints.append("code that checks or depends on the type (e.g. dtype == 'object', float64 math) "
+                           "may behave differently even though the values look the same")
+        if sev == "ADDED":
+            f.hints.append("extra fields rarely break code, unless it compares whole outputs or schemas")
+        rv.findings.append(f)
+
+    rv.findings.sort(key=lambda f: (ORDER.index(f.severity), -len(f.cases), f.group))
+    rv.next_steps = _next_steps(a, rv)
+    return rv
+
+
+def _next_steps(a: AgreementResult, rv: Review) -> list[str]:
+    steps: list[str] = []
+    sev_count: dict[str, int] = {}
+    for f in rv.findings:
+        sev_count[f.severity] = sev_count.get(f.severity, 0) + len(f.cases)
+    if any("DIFFERENT between the two recordings" in n for n in rv.env_notes):
+        steps.append("Re-record old and new with the SAME test script; otherwise the comparison is not valid.")
+    if sev_count.get("BREAKING"):
+        steps.append(f"Fix or consciously accept the {sev_count['BREAKING']} BREAKING case(s) first; "
+                     "they can make code that uses these outputs fail.")
+    for c in rv.env:
+        if c.kind in ("MAJOR", "minor") and c.link:
+            steps.append(f"Read the release notes for {c.what} {c.old} -> {c.new} ({c.kind} update): {c.link}")
+    top = next((f for f in rv.findings if f.severity != "NOISE"), None)
+    if top is not None:
+        steps.append(f"Inspect an example of the top finding: {rv.inspect_cmd}{_quote(top.example_case)}")
+    if sev_count and set(sev_count) <= {"PRECISION", "NOISE", "ADDED"} and sev_count.get("PRECISION"):
+        worst = max((f.max_abs_diff or 0) for f in rv.findings if f.severity == "PRECISION")
+        steps.append(f"Only small number differences: if they are acceptable, rerun with --atol {_nice_up(worst)}.")
+    if not a.baseline_used and a.n_changed:
+        steps.append("Rule out noise: record the OLD version a second time and add --baseline <file>; "
+                     "non-deterministic code can look like a change.")
+    if a.unstable_ids:
+        steps.append(f"{len(a.unstable_ids)} case(s) are non-deterministic even without the update: "
+                     "fix seeds / threads (e.g. cv2.setNumThreads(1), torch.manual_seed) or exclude them.")
+    if a.suggested_n and a.suggested_n > a.n_cases:
+        steps.append(f"Not enough cases for a clear verdict: about {a.suggested_n} are needed (now {a.n_cases}).")
+    if a.speed is not None and a.speed.ci_low > 1.10:
+        steps.append(f"Performance: the new version is {a.speed.ratio:.2f}x slower; check whether that matters.")
+    if not a.n_changed and not sev_count:
+        steps.append(f"Nothing changed in {a.n_cases} cases. If these cases cover your real usage, "
+                     "the switch is safe for them.")
+    return steps
+
+
+def _nice_up(x: float) -> str:
+    """Smallest 'round' tolerance that accepts x (integers stay integers)."""
+    if x <= 0 or not math.isfinite(x):
+        return "0"
+    if abs(x - round(x)) < 1e-9:
+        return f"{round(x):g}"
+    exp = math.floor(math.log10(x)) - 1
+    return f"{math.ceil(x / 10 ** exp) * 10 ** exp:.3g}"
+
+
+def _quote(s: str | None) -> str:
+    s = s or ""
+    return f'"{s}"' if any(ch in s for ch in ' &|<>()') else s
+
+
+# ----------------------------------------------------------------- rendering
+
+
+def review_to_text(rv: Review, a: AgreementResult, verdict_line: str) -> str:
+    L = ["=" * 78, "REVIEW SUMMARY", "=" * 78]
+    if rv.env:
+        L.append("What was switched:")
+        for c in rv.env:
+            if c.kind == "same":
+                continue
+            tag = {"MAJOR": "MAJOR update", "minor": "minor update", "patch": "patch update",
+                   "build": "different build", "added": "added", "removed": "removed"}.get(c.kind, "changed")
+            L.append(f"  {c.what:<24} {c.old!s} -> {c.new!s}   [{tag}]")
+            if c.link:
+                L.append(f"  {'':<24} release notes: {c.link}")
+        same = [c.what for c in rv.env if c.kind == "same"]
+        if same:
+            L.append(f"  unchanged: {', '.join(same)}")
+    for n in rv.env_notes:
+        L.append(f"  note: {n}")
+    L += ["", verdict_line]
+    if rv.findings:
+        L.append(f"Inspect any case:  {rv.inspect_cmd}<case id>")
+    if a.baseline_used:
+        L.append(f"  (noise baseline used: {len(a.unstable_ids)} unstable case(s) left out of the verdict)")
+    if rv.findings:
+        L += ["", "Findings (most important first):"]
+        for f in rv.findings:
+            count = f"{len(f.cases)} of {f.group_total}" if f.group_total else f"{len(f.cases)}"
+            crash = "CRASH" in f.group.upper() or f.title.upper().startswith(("NEW CRASH", "CRASH"))
+            where = "" if (crash or f.group == "(output)" or f.title.startswith(f.group)) else f"{f.group}: "
+            plural = "s" if (f.group_total or len(f.cases)) != 1 else ""
+            L.append(f"  [{f.severity:<9}] {where}{f.title}  ({count} case{plural})")
+            if not f.group_total:  # name the affected cases
+                names = ", ".join(f.cases[:4]) + (f", ... (+{len(f.cases) - 4})" if len(f.cases) > 4 else "")
+                L.append(f"  {'':<11} cases: {names}")
+            for h in f.hints:
+                L.append(f"  {'':<11} - {h}")
+            L.append(f"  {'':<11} inspect: --case {_quote(f.example_case)}")
+        L.append("")
+        L.append("  Severity: " + "; ".join(f"{s} = {MEANING[s]}" for s in ORDER
+                                           if any(f.severity == s for f in rv.findings)))
+    if rv.next_steps:
+        L += ["", "Next steps:"]
+        L += [f"  {i}. {s}" for i, s in enumerate(rv.next_steps, 1)]
+    L += ["=" * 78, ""]
+    return "\n".join(L)
+
+
+def _md(text: str) -> str:
+    """Make text safe inside a Markdown table cell ('|' would start a new column)."""
+    return str(text).replace("|", "\\|").replace("\n", " ")
+
+
+def review_to_markdown(rv: Review) -> str:
+    icon = {"BREAKING": "🔴", "BEHAVIOUR": "🟠", "TYPE": "🟡", "PRECISION": "🔵", "ADDED": "🟢",
+            "FIXED": "🟢", "NOISE": "⚪"}
+    out = []
+    changed = [c for c in rv.env if c.kind != "same"]
+    if changed:
+        out += ["**What was switched**", "", "| | old | new | |", "|---|---|---|---|"]
+        out += [f"| {c.what} | {c.old} | {c.new} | {c.kind}{f' · [release notes]({c.link})' if c.link else ''} |"
+                for c in changed]
+        out.append("")
+    out += [f"> {_md(n)}" for n in rv.env_notes]
+    if rv.findings:
+        out += ["", "**Findings**", "", "| | Severity | What | Cases |", "|---|---|---|---|"]
+        for f in rv.findings:
+            count = f"{len(f.cases)} of {f.group_total}" if f.group_total else str(len(f.cases))
+            crash = "CRASH" in f.group.upper() or f.title.upper().startswith(("NEW CRASH", "CRASH"))
+            where = "" if (crash or f.group == "(output)" or f.title.startswith(f.group)) else f"`{f.group}`: "
+            cell = where + _md(f.title)
+            if not f.group_total:
+                cell += "<br>cases: " + ", ".join(f"`{c}`" for c in f.cases[:4]) + (
+                    f" (+{len(f.cases) - 4})" if len(f.cases) > 4 else "")
+            cell += "".join(f"<br>– {_md(h)}" for h in f.hints)
+            out.append(f"| {icon[f.severity]} | {f.severity} | {cell} | {count} |")
+    if rv.next_steps:
+        out += ["", "**Next steps**", ""] + [f"{i}. {_md(s)}" for i, s in enumerate(rv.next_steps, 1)]
+    return "\n".join(out)

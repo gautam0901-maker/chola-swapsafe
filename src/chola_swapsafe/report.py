@@ -214,8 +214,14 @@ def _speed_lines(a: AgreementResult) -> list[str]:
     return out
 
 
-def agreement_to_text(a: AgreementResult, show_changed: int = 10) -> str:
+def agreement_to_text(a: AgreementResult, show_changed: int = 10, review=None) -> str:
     lines = ["chola-swapsafe: does the new system give the same outputs?", ""]
+    if review is not None:
+        from .review import review_to_text
+        verdict_line = (f"VERDICT: {_AGREE_HEADLINE[a.verdict.value]} - {a.n_changed} of {a.n_cases} outputs "
+                        f"changed ({_pct(a.change_rate)}, {a.confidence:.0%} CI [{_pct(a.ci_low)}, "
+                        f"{_pct(a.ci_high)}]); limit {_pct(a.max_change_rate)}")
+        lines = [review_to_text(review, a, verdict_line), "DETAILS", ""]
     lines.append(f"Cases compared : {a.n_cases} (paired by case_id)")
     rule = _MODE_TEXT[a.mode]
     if a.mode in ("numeric", "structured"):
@@ -231,6 +237,9 @@ def agreement_to_text(a: AgreementResult, show_changed: int = 10) -> str:
             f"Number drift   : max |diff| {a.max_abs_diff:.3g}, per-case max |diff| "
             f"median {a.median_case_max_abs_diff:.3g}, p99 {a.p99_case_max_abs_diff:.3g}"
         )
+    if a.baseline_used:
+        lines.append(f"Noise baseline : {len(a.unstable_ids)} case(s) change even between two OLD runs "
+                     "(left out of the verdict)")
     if a.new_crashes or a.fixed_crashes or a.both_crash:
         lines.append(
             f"Crashes        : {len(a.new_crashes)} NEW, {len(a.fixed_crashes)} fixed, "
@@ -306,7 +315,7 @@ def agreement_to_text(a: AgreementResult, show_changed: int = 10) -> str:
     return "\n".join(lines)
 
 
-def agreement_to_markdown(a: AgreementResult, show_changed: int = 10) -> str:
+def agreement_to_markdown(a: AgreementResult, show_changed: int = 10, review=None) -> str:
     icon = {"SAFE": "✅", "WORSE": "❌", "NOT_ENOUGH_DATA": "⚠️"}[a.verdict.value]
     out = [
         f"### {icon} swapsafe diff: {_AGREE_HEADLINE[a.verdict.value]}",
@@ -332,6 +341,9 @@ def agreement_to_markdown(a: AgreementResult, show_changed: int = 10) -> str:
     if a.accuracy is not None:
         s = a.accuracy.stats
         out.append(f"| Accuracy old / new | {s.p_old:.1%} / {s.p_new:.1%} ({a.accuracy.verdict.value}) |")
+    if review is not None:
+        from .review import review_to_markdown
+        out += ["", review_to_markdown(review), "", "<details><summary>Details</summary>", ""]
     if a.groups and a.n_changed:
         out += ["", "**Changed by group**", "", "| Group | Changed |", "|---|---|"]
         out += [f"| `{g['group']}` | {g['changed']} of {g['cases']} |" for g in a.groups if g["changed"]]
@@ -345,11 +357,15 @@ def agreement_to_markdown(a: AgreementResult, show_changed: int = 10) -> str:
             for c in a.changed[:show_changed]
         ]
         out += ["", "</details>"]
+    if review is not None:
+        out += ["", "</details>"]
     return "\n".join(out)
 
 
-def agreement_to_json(a: AgreementResult) -> str:
+def agreement_to_json(a: AgreementResult, review=None) -> str:
     d = asdict(a)
+    if review is not None:
+        d["review"] = asdict(review)
     d["verdict"] = a.verdict.value
     if a.accuracy is not None:
         d["accuracy"] = json.loads(to_json(a.accuracy))

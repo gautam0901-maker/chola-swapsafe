@@ -1,4 +1,4 @@
-"""Command line: ``swapsafe compare | diff | check | init | record | plan``.
+"""Command line: ``swapsafe compare | diff | show | check | init | record | plan``.
 
 Exit codes for ``compare`` and ``diff`` (useful in CI):
   0 = SAFE or BETTER, 1 = WORSE / CHANGED, 2 = NOT_ENOUGH_DATA, 3 = input/usage error
@@ -17,7 +17,7 @@ from .check import to_markdown as check_md
 from .check import to_text as check_text
 from .compare import compare
 from .init import write_harness
-from .io import InputError, load_outputs, load_records
+from .io import InputError, load_meta, load_outputs, load_records
 from .planner import plan_binary, plan_continuous
 from .record import HarnessError, record
 from .report import (
@@ -28,6 +28,8 @@ from .report import (
     to_markdown,
     to_text,
 )
+from .review import build_review
+from .show import show_case
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -92,6 +94,17 @@ def _parser() -> argparse.ArgumentParser:
     d.add_argument("--output-field", default=None, help="name of the output column/key")
     d.add_argument("--case-field", default=None)
     d.add_argument("--target-field", default=None)
+    d.add_argument(
+        "--baseline", default=None, metavar="OLD_AGAIN",
+        help="a second recording of the OLD version: cases that change even without the update "
+        "are marked as noise and left out of the verdict",
+    )
+    d.add_argument(
+        "--small-change", type=float, default=0.02,
+        help="number changes up to this share of the value range count as PRECISION, not "
+        "BEHAVIOUR (default 0.02 = 2%%)",
+    )
+    d.add_argument("--no-review", action="store_true", help="only the statistics, no review summary")
     d.add_argument("--format", choices=["text", "markdown", "json"], default="text")
     d.add_argument("--show-changed", type=int, default=10)
 
@@ -114,6 +127,15 @@ def _parser() -> argparse.ArgumentParser:
     it.add_argument("--kind", choices=["onnx", "function", "cli"], default=None,
                     help="override the detected kind")
     it.add_argument("--force", action="store_true", help="overwrite an existing file")
+
+    sh = sub.add_parser("show", help="show everything about one case (to confirm a finding)")
+    sh.add_argument("old")
+    sh.add_argument("new")
+    sh.add_argument("--case", required=True, help="case id, as listed in the diff report")
+    sh.add_argument("--rtol", type=float, default=1e-4)
+    sh.add_argument("--atol", type=float, default=1e-5)
+    sh.add_argument("--normalize-text", action="store_true")
+    sh.add_argument("--limit", type=int, default=8, help="differing positions to list per array")
 
     ck = sub.add_parser("check", help="run several checks from a TOML file; SAFE only if all pass")
     ck.add_argument("config", help="e.g. swapsafe.toml")
@@ -159,6 +181,12 @@ def _plan(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Windows consoles / redirected output may not be UTF-8: never crash while printing
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     args = _parser().parse_args(argv)
     try:
         if args.cmd == "plan":
@@ -170,8 +198,9 @@ def main(argv: list[str] | None = None) -> int:
                 "case_field": args.case_field,
                 "target_field": args.target_field,
             }
+            old_recs = load_outputs(args.old, **kw)
             res = compare_outputs(
-                load_outputs(args.old, **kw),
+                old_recs,
                 load_outputs(args.new, **kw),
                 args.max_change_rate,
                 mode=args.mode,
@@ -182,19 +211,30 @@ def main(argv: list[str] | None = None) -> int:
                 confidence=args.confidence,
                 accuracy_margin=args.margin,
                 max_slowdown=args.max_slowdown,
+                baseline=load_outputs(args.baseline, **kw) if args.baseline else None,
             )
+            rv = None
+            if not args.no_review:
+                rv = build_review(res, old_recs, args.old, args.new, load_meta(args.old),
+                                  load_meta(args.new), small_change=args.small_change)
             if args.format == "json":
-                print(agreement_to_json(res))
+                print(agreement_to_json(res, rv))
             elif args.format == "markdown":
-                print(agreement_to_markdown(res, args.show_changed))
+                print(agreement_to_markdown(res, args.show_changed, rv))
             else:
-                print(agreement_to_text(res, args.show_changed))
+                print(agreement_to_text(res, args.show_changed, rv))
             code = res.verdict.exit_code
             if res.accuracy is not None:
                 code = max(code, res.accuracy.verdict.exit_code)
             if res.speed is not None and res.speed.verdict is not None:
                 code = max(code, res.speed.verdict.exit_code)
             return code
+
+        if args.cmd == "show":
+            print(show_case(load_outputs(args.old), load_outputs(args.new), args.case,
+                            rtol=args.rtol, atol=args.atol, normalize_text=args.normalize_text,
+                            limit=args.limit))
+            return 0
 
         if args.cmd == "check":
             overrides = {}

@@ -50,61 +50,96 @@ swapsafe record examples/pandas_upgrade/harness.py -o pandas_new.jsonl
 swapsafe diff pandas_old.jsonl pandas_new.jsonl --max-change-rate 0.05
 ```
 
-Real output (the recorded files are in `examples/pandas_upgrade/`, so you can run the diff yourself):
+Real output, the top of the report (the recorded files are in `examples/pandas_upgrade/`, so you
+can run the diff yourself):
 
 ```text
-Cases compared : 24 (paired by case_id)
-Changed        : 12 of 24 = 50.00%   95% CI [29.12%, 70.88%]
-Crashes        : 2 NEW, 0 fixed, 0 in both versions
+REVIEW SUMMARY
+What was switched:
+  pandas                   2.2.3 -> 3.1.2   [MAJOR update]
+                           release notes: https://pypi.org/project/pandas/3.1.2/
 
-VERDICT: CHANGED - too many outputs differ
+VERDICT: CHANGED - too many outputs differ - 12 of 24 outputs changed (50.00%, 95% CI [29.12%, 70.88%])
 
-What changed (cases affected, by field):
-  dtype            6 cases ( 25.00%)  changed, e.g. 'object' -> 'str'
-  dtypes.city      2 cases (  8.33%)  changed, e.g. 'object' -> 'str'
-  index            1 cases (  4.17%)  list shorter in 1 case(s), mean change -1.00 items
-  values[*]        1 cases (  4.17%)  values changed (1 of 56 values = 1.79%), max |diff| 99
+Findings (most important first):
+  [BREAKING ] NEW CRASH ValueError: Invalid frequency: H. ...  (1 case)
+              cases: date_range_hourly
+              - the OLD version warned: FutureWarning: 'H' is deprecated and will be removed ...
+  [BREAKING ] index: structure changed (length), e.g. index: length 4 -> 3  (1 case)
+              cases: groupby_categorical
+              - the OLD version warned: FutureWarning: The default of observed=False is deprecated ...
+  [BEHAVIOUR] values[*]: results changed (max |diff| 99 = 99.0% of the value range)  (1 case)
+              cases: chained_assignment
+              - the OLD version warned: FutureWarning: ChainedAssignmentError: behaviour will change ...
+              - LARGE difference (more than 25% of the value range): check correctness, not rounding
+  [TYPE     ] dtype: data type changed, e.g. dtype: 'object' -> 'str'  (6 cases)
+              - code that checks or depends on the type may behave differently ...
 
-New crashes (old version worked):
-     1 x ValueError: Invalid frequency: H. ...
-     1 x ValueError: Invalid frequency: M. ...
-
-Warnings recorded (cases in old / new):
-     1 / 0    FutureWarning: ChainedAssignmentError: behaviour will change in pandas 3.0!
-     1 / 0    FutureWarning: 'H' is deprecated and will be removed in a future version ...
-  -> 4 of the 12 changed cases already raised a warning in the OLD version.
-
-Changed cases (12):
-  - date_range_hourly: NEW CRASH ValueError: Invalid frequency: H. ...
-  - chained_assignment: values[0]: 100 -> 1
-  - groupby_categorical: index: length 4 -> 3 (+1 more)
-  ...
+Next steps:
+  1. Fix or consciously accept the 3 BREAKING case(s) first; ...
+  2. Read the release notes for pandas 2.2.3 -> 3.1.2 (MAJOR update): https://...
+  3. Inspect an example of the top finding: swapsafe show ... --case date_range_hourly
+  4. Rule out noise: record the OLD version a second time and add --baseline <file>; ...
 ```
 
-Every line is a real pandas 3 change: removed frequency aliases (crash), the new `str` dtype, empty
-categories dropped by `groupby`, and **chained assignment silently no longer writing the value**
-(100 → 1). That last one doesn't crash, it just gives a different number.
+Every finding is a real pandas 3 change: removed frequency aliases (crash), empty categories dropped
+by `groupby`, the new `str` dtype, and **chained assignment silently no longer writing the value**
+(100 → 1), which gives a different number without any error. The old version had warned about 4 of
+the 12 changes, and the report shows that next to each finding.
 
-### Example: OpenCV 4.14 → 5.1 (or your own build vs the official wheel)
+## What the report gives a reviewer
+
+Large, noisy diffs get skimmed and accepted without being read. swapsafe's report is designed for a
+reviewer who has to make a decision:
+
+| A reviewer asks... | swapsafe shows |
+|---|---|
+| What exactly was switched? | package versions with **MAJOR / minor / patch**, release-notes link, Python, platform, build info, and a warning if the test script itself changed |
+| Is it safe? | one verdict with a confidence interval, against a limit you chose beforehand |
+| What changed, most important first? | **findings by severity**: BREAKING (crash, missing field, structure) → BEHAVIOUR → TYPE → PRECISION (rounding) → ADDED → FIXED → NOISE |
+| Why might it have changed? | hints: *the old version warned about this*, *all inputs affected → systematic*, *only some → depends on the data*, *difference is 1.6% of the range → rounding*, *non-deterministic* |
+| Is it real or just noise? | `--baseline old_again.jsonl`: cases that change even between two runs of the OLD version are marked NOISE and left out of the verdict |
+| Can I see it myself? | `swapsafe show OLD NEW --case ID`: both sides, every difference, and for arrays where the largest difference is, the first differing positions and the size distribution |
+| What do I do now? | **next steps**: what to fix first, which release notes to read, which case to inspect, which `--atol` would accept rounding |
+
+The text report is plain ASCII (safe on every terminal); `--format markdown` gives the same review as
+a pull-request comment, `--format json` for tools.
+
+### Example: OpenCV 4.14 → 5.1 on Windows ARM64, with a noise baseline
 
 `examples/opencv_upgrade/harness.py` runs 36 everyday OpenCV operations (resize, colour conversion,
-blur, Canny, warps, contours, kmeans, ORB, ...) on 8 seeded synthetic images. On Linux x86-64,
-opencv-python-headless 4.14.0.94 → 5.1.0.95:
+blur, Canny, warps, contours, kmeans, ORB, ...) on 8 seeded synthetic images. Recorded on a Windows 11
+ARM64 laptop: a self-built opencv-python 4.14.0 wheel (twice) and the official 5.1.0.95 wheel.
 
 ```text
-$ swapsafe diff cv_4.14.jsonl cv_5.1.jsonl --max-change-rate 0.05 --atol 0
-Changed        : 16 of 288 = 5.56%   95% CI [3.21%, 8.87%]
+$ swapsafe diff cv_4.14.jsonl cv_5.1.jsonl --max-change-rate 0.05 --atol 0 --baseline cv_4.14_again.jsonl
+What was switched:
+  opencv-python            4.14.0+031876b -> 5.1.0.95   [MAJOR update]
+  note: info 'build' differs: old: C++ Compiler: ...VS 2022/BuildTools/MSVC/14.44...; new: ...MSVC/14.52...
 
-Changed by group (case id before '/'):
-  warp_affine                 8 of 8    cases changed
-  warp_perspective            8 of 8    cases changed
-  unchanged (34 groups): adaptive_threshold, bilateral, box_filter, canny, clahe, ...
+Findings (most important first):
+  [PRECISION] warp_affine: small number differences (max |diff| 4 = 1.6% of the value range)  (8 of 8 cases)
+              - all 8 inputs of 'warp_affine' are affected -> systematic change (implementation, ...)
+              - rounding-size difference; to accept it rerun with --atol 4
+  [PRECISION] warp_perspective: small number differences (max |diff| 4 = 1.6% of the value range)  (8 of 8 cases)
+  [NOISE    ] kmeans: output changes even between two runs of the OLD version  (3 of 8 cases)
+  [NOISE    ] clahe: output changes even between two runs of the OLD version  (2 of 8 cases)
+              - non-deterministic: fix seeds / threads before trusting comparisons of these cases
 ```
 
-Everything else is bit-identical; only the two warp functions moved pixels (by up to 4 grey levels).
-Recording the **same** environment twice is a quick determinism check: it must report
-`(all outputs identical)`. The harness also saves OpenCV's build information (`info()`) in the
-`.meta.json` file, so you can see which build produced which result.
+Without the baseline, CLAHE and kmeans would look like effects of the upgrade. In fact the self-built
+4.14 wheel was **non-deterministic with multiple threads** (CLAHE differed by up to 248 grey levels
+between identical calls), a Windows ARM64 threading problem that OpenCV fixed upstream
+(opencv/opencv#30602, fixed by #29833/#29835). The official 5.1 wheel is deterministic. Everything else
+is bit-identical; only the two warp functions moved pixels, by up to 4 grey levels:
+
+```text
+$ swapsafe show cv_4.14.jsonl cv_5.1.jsonl --case warp_affine/synthetic0 --atol 0
+  - (output): 1521 of 12288 array values differ, max |diff| 4
+    largest difference at (8, 54, 0): old 201 -> new 205
+    size of differences: |d|=1: 1322, |d|=2: 143, |d|=3: 49, |d|=4: 7
+    rows affected: 64 of 64 (0..63)
+```
 
 ### Let swapsafe write the test script
 
@@ -130,6 +165,7 @@ case, plus the Python and package versions (`PACKAGES = [...]` in the harness) i
 | `swapsafe diff` | the **outputs** of old and new (no correct answers needed) | Does the new version still give the same outputs? What changed? |
 | `swapsafe compare` | a **score** per case (pass/fail, accuracy, recall, errors, latency) | Is the new version not worse than the old one by more than my margin? |
 | `swapsafe check` | several of the above in a TOML file | Is it safe on **all** of them? |
+| `swapsafe show` | old + new file and a case id | Everything about one case, to confirm a finding |
 | `swapsafe record` / `init` | a test script / a target | (produce the files above) |
 | `swapsafe plan` | | How many test cases do I need? |
 
@@ -150,6 +186,9 @@ swapsafe diff old.jsonl new.jsonl --max-change-rate 0.01 [--mode ...] [--max-slo
 | `auto` (default) | | structured for dicts, numeric for numbers, else exact |
 
 * A **new crash** (the old version worked) always counts as a change and is listed first.
+* `--baseline old_again.jsonl` (a second recording of the old version) separates real changes
+  from non-determinism.
+* `--small-change 0.02` sets what counts as PRECISION (≤ 2% of the value range) vs BEHAVIOUR.
 * `--max-slowdown 1.2` also fails the check if the new version is more than 20% slower
   (paired geometric-mean time ratio with a 95% interval).
 * If both files contain a `target`, `--margin` also checks accuracy.
@@ -272,7 +311,8 @@ point estimates, interval limits within 0.0003.
 - [x] v0.1: `compare` (paired non-inferiority), `plan`
 - [x] v0.2: `diff` (output agreement), accuracy against targets
 - [x] v0.2.1: `record`, `init`, structured "what changed" diff, crashes, warnings, speed,
-      `--aggregate pooled`, `check` (several metrics)
+      `--aggregate pooled`, `check` (several metrics), review summary with severities, hints and
+      next steps, noise baseline, `show`
 - [ ] v0.3: `swapsafe run`: create the old/new environments automatically
       (`--old "onnxruntime==1.20" --new "onnxruntime==1.21"`) and compare in one command
 - [ ] Detection-aware diff (match boxes by IoU), GitHub Action + PR comment, pytest plugin

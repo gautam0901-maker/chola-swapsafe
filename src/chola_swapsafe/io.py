@@ -178,3 +178,14 @@ def load_outputs(
     if not out:
         raise InputError(f"{path}: no rows found")
     return out
+
+
+def load_meta(results_path: str | Path) -> dict[str, Any] | None:
+    """The .meta.json written by `swapsafe record` next to a results file, if it exists."""
+    p = Path(str(results_path) + ".meta.json")
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return None

@@ -77,12 +77,23 @@ def _iter_cases(obj: Any) -> Iterable[tuple[str, Any]]:
 def environment(packages: list[str]) -> dict[str, Any]:
     from . import __version__
 
-    versions = {}
+    versions, urls = {}, {}
     for p in packages:
         try:
-            versions[p] = importlib.metadata.version(p)
+            dist = importlib.metadata.distribution(p)
         except importlib.metadata.PackageNotFoundError:
             versions[p] = None
+            continue
+        versions[p] = dist.version
+        links = {}
+        for entry in dist.metadata.get_all("Project-URL") or []:  # "Changelog, https://..."
+            label, _, url = entry.partition(",")
+            if url.strip():
+                links[label.strip()] = url.strip()
+        if dist.metadata.get("Home-page"):
+            links.setdefault("Homepage", dist.metadata["Home-page"])
+        if links:
+            urls[p] = links
     return {
         "swapsafe": __version__,
         "python": sys.version.split()[0],
@@ -90,6 +101,7 @@ def environment(packages: list[str]) -> dict[str, Any]:
         "platform": platform.platform(),
         "machine": platform.machine(),
         "packages": versions,
+        "package_urls": urls,
         "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 

@@ -41,6 +41,7 @@ class Diff:
     old: Any = None
     new: Any = None
     detail: float | None = None  # abs difference, or length change
+    rel: float | None = None  # size of a number change relative to the values (0.02 = 2% of range)
 
     def short(self) -> str:
         def s(x: Any) -> str:
@@ -131,8 +132,10 @@ def _walk(a, b, path, out, rtol, atol, norm, tally) -> None:
         one_nan = math.isnan(float(a)) or math.isnan(float(b))
         same = False if one_nan else math.isclose(a, b, rel_tol=rtol, abs_tol=atol)
         if not same:
-            d = abs(b - a) if math.isfinite(a) and math.isfinite(b) else math.inf
-            out.append(Diff(path, "value", a, b, d))
+            finite = math.isfinite(a) and math.isfinite(b)
+            d = abs(b - a) if finite else math.inf
+            rel = d / max(abs(a), abs(b), 1e-12) if finite else math.inf
+            out.append(Diff(path, "value", a, b, d, rel))
         _leaf(tally, path, not same)
         return
 
@@ -168,7 +171,11 @@ def _walk(a, b, path, out, rtol, atol, norm, tally) -> None:
             mx = float(np.nanmax(d)) if np.isfinite(d).any() else math.inf
             if np.isnan(d).any():
                 mx = math.inf
-            out.append(Diff(path, "value", f"{n_bad} of {xa.size} array values differ", None, mx))
+            with np.errstate(invalid="ignore"):
+                scale = max(float(np.nanmax(np.abs(xa))) if np.isfinite(xa).any() else 0.0,
+                            float(np.nanmax(np.abs(xb))) if np.isfinite(xb).any() else 0.0, 1e-12)
+            out.append(Diff(path, "value", f"{n_bad} of {xa.size} array values differ", None, mx,
+                            mx / scale if math.isfinite(mx) else math.inf))
         _leaf(tally, path + "[*]", bool(n_bad), n=max(int(xa.size), 1), n_changed=n_bad)
         return
 

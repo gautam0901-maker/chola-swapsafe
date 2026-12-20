@@ -68,6 +68,9 @@ class ChangedCase:
     new: Any
     max_abs_diff: float | None = None
     summary: str | None = None  # structured mode / crashes: human-readable description
+    diffs: list = field(default_factory=list)  # structured mode: all Diff objects of this case
+    rel: float | None = None  # largest relative number change in this case
+    unstable: bool = False  # also changes WITHOUT the update (seen in the baseline)
 
 
 @dataclass
@@ -118,6 +121,8 @@ class AgreementResult:
     path_changes: list[PathChange] = field(default_factory=list)
     speed: SpeedResult | None = None
     warning_summary: list[dict] = field(default_factory=list)  # [{category, message, old, new}]
+    baseline_used: bool = False
+    unstable_ids: list[str] = field(default_factory=list)  # change between two OLD recordings
     groups: list[dict] = field(default_factory=list)  # by case-id prefix before "/": [{group, cases, changed}]
     changed_with_old_warning: int = 0  # changed cases that had a warning in the OLD version
     warnings: list[str] = field(default_factory=list)
@@ -288,7 +293,11 @@ def compare_outputs(
     confidence: float = 0.95,
     accuracy_margin: float | None = None,
     max_slowdown: float | None = None,
+    baseline: list[OutputRecord] | None = None,
 ) -> AgreementResult:
+    """``baseline``: a second recording of the OLD system. Cases whose output differs between
+    the two old recordings are unstable (non-deterministic): they are listed separately and
+    left out of the verdict, so noise is not mistaken for an effect of the update."""
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
     if not 0 < max_change_rate < 1:
@@ -346,14 +355,21 @@ def compare_outputs(
             per_case_diffs.append(diffs)
             if diffs:
                 more = f" (+{len(diffs) - 1} more)" if len(diffs) > 1 else ""
-                changed.append(ChangedCase(c, None, None, summary=diffs[0].short() + more))
+                rels = [d.rel for d in diffs if d.rel is not None]
+                mxs = [d.detail for d in diffs if d.kind == "value" and d.detail is not None]
+                changed.append(ChangedCase(c, None, None, max(mxs) if mxs else None,
+                                           summary=diffs[0].short() + more, diffs=diffs,
+                                           rel=max(rels) if rels else None))
             continue
 
         if mode == "exact":
             if normalize_text:
                 a, b = _norm_text(a), _norm_text(b)
             if a != b:
-                changed.append(ChangedCase(c, a, b))
+                rel = None
+                if _is_number(a) and _is_number(b):
+                    rel = abs(b - a) / max(abs(a), abs(b), 1e-12)
+                changed.append(ChangedCase(c, a, b, rel=rel))
             continue
 
         a, b = _unwrap(a), _unwrap(b)
@@ -371,15 +387,19 @@ def compare_outputs(
             cmax = float("inf")
         case_max_diffs.append(cmax)
 
+        with np.errstate(invalid="ignore"):
+            scale = max(float(np.nanmax(np.abs(xa))) if np.isfinite(xa).any() else 0.0,
+                        float(np.nanmax(np.abs(xb))) if np.isfinite(xb).any() else 0.0, 1e-12)
+        crel = cmax / scale if math.isfinite(cmax) else math.inf
         if mode == "numeric":
             if not np.allclose(xa, xb, rtol=rtol, atol=atol, equal_nan=True):
-                changed.append(ChangedCase(c, _short(a), _short(b), cmax))
+                changed.append(ChangedCase(c, _short(a), _short(b), cmax, rel=crel))
         else:  # argmax
             if xa.ndim == 0:
                 raise ValueError("argmax mode needs vector outputs (e.g. logits per class)")
             ia, ib = int(np.argmax(xa)), int(np.argmax(xb))
             if ia != ib:
-                changed.append(ChangedCase(c, f"class {ia}", f"class {ib}", cmax))
+                changed.append(ChangedCase(c, f"class {ia}", f"class {ib}", cmax, rel=crel))
 
     # most important first: new crashes, then changed crashes, then fixed crashes, then the rest
     def _rank(ch: ChangedCase) -> int:
@@ -392,7 +412,21 @@ def compare_outputs(
         return 3
     changed.sort(key=_rank)  # stable: case order is kept inside each group
 
-    n, k = len(ids), len(changed)
+    unstable: set[str] = set()
+    if baseline is not None:
+        base = compare_outputs(old, baseline, 0.5, mode=mode, rtol=rtol, atol=atol,
+                               normalize_text=normalize_text, allow_missing=True,
+                               confidence=confidence)
+        unstable = {ch.case_id for ch in base.changed} & set(ids)
+        for ch in changed:
+            ch.unstable = ch.case_id in unstable
+        changed.sort(key=lambda ch: ch.unstable)  # real changes first, noise last
+        if len(unstable) == len(ids):
+            raise ValueError("every case differs between the two OLD recordings (baseline); "
+                             "outputs are not deterministic, so nothing can be compared")
+
+    n = len(ids) - len(unstable)
+    k = sum(1 for ch in changed if not ch.unstable)
     lo, hi = change_rate_ci(k, n, confidence)
     if hi < max_change_rate:
         verdict = Verdict.SAFE
@@ -447,7 +481,7 @@ def compare_outputs(
         {"category": k[0], "message": k[1], "old": v["old"], "new": v["new"]}
         for k, v in sorted(wcount.items(), key=lambda kv: -(kv[1]["old"] + kv[1]["new"]))
     ]
-    changed_ids = {ch.case_id for ch in changed}
+    changed_ids = {ch.case_id for ch in changed if not ch.unstable}
     changed_with_old_warning = sum(1 for c in changed_ids if o[c].warnings)
 
     # Case ids like "resize/img01" -> per-group summary ("which operation changed?")
@@ -499,6 +533,8 @@ def compare_outputs(
         warning_summary=warning_summary,
         changed_with_old_warning=changed_with_old_warning,
         groups=groups,
+        baseline_used=baseline is not None,
+        unstable_ids=sorted(unstable),
         warnings=warnings,
     )
 
