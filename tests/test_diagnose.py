@@ -122,3 +122,44 @@ def test_details_exclude_noise(tmp_path, capsys):
     assert "Changed cases (3 + 1 non-deterministic, marked [noise])" in out
     assert "[noise] rand/0" in out
     assert "--atol 0 --case" in out
+
+
+def test_show_starts_with_raw_outputs_side_by_side():
+    old = [OutputRecord("p/0", {"index": ["a", "b", "c"], "values": [100, 2, 3]})]
+    new = [OutputRecord("p/0", {"index": ["a", "b", "c"], "values": [1, 2, 3]})]
+    out = show_case(old, new, "p/0")
+    i0, i1 = out.index("0. THE OUTPUTS"), out.index("1. OUTPUT DIFFERENCE")
+    assert i0 < i1
+    raw = out[i0:i1]
+    star = [ln for ln in raw.splitlines() if ln.startswith("  *")]
+    assert len(star) == 1 and "100" in star[0] and "| " in star[0]
+
+
+def test_show_array_window_has_old_new_and_delta():
+    a, b = _rounding_pair()
+    out = show_case([_rec("w/0", a)], [_rec("w/0", b)], "w/0", atol=0)
+    raw = out[out.index("0. THE OUTPUTS"):out.index("1. OUTPUT DIFFERENCE")]
+    assert "NEW - OLD" in raw and "+3" in raw and "channel 0" in raw
+
+
+def test_save_case_writes_json_and_png(tmp_path):
+    from chola_swapsafe.show import save_case
+    a, b = _rounding_pair()
+    files = save_case([_rec("w/0", a)], [_rec("w/0", b)], "w/0", str(tmp_path))
+    names = sorted(p.split("/")[-1].split("\\")[-1] for p in files)
+    assert "w_0.old.json" in names and "w_0.new.png" in names
+    assert any(n.startswith("w_0.diff_x") for n in names)
+    assert (tmp_path / "w_0.old.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_review_finding_has_raw_line(tmp_path, capsys):
+    from chola_swapsafe.cli import main
+    a, b = _rounding_pair()
+    old, new = tmp_path / "o.jsonl", tmp_path / "n.jsonl"
+    for p, arr in ((old, a), (new, b)):
+        with open(p, "w") as fh:
+            fh.write(json.dumps({"case_id": "warp/0", "output": {"__ndarray__": arr.tolist(),
+                                 "shape": list(arr.shape), "dtype": "uint8"}}) + "\n")
+    main(["diff", str(old), str(new), "--max-change-rate", "0.05", "--atol", "0"])
+    out = capsys.readouterr().out
+    assert "raw (warp/0, row 0" in out and "old [" in out and "-> new [" in out

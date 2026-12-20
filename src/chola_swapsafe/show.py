@@ -85,7 +85,7 @@ def show_case(
     o = {r.case_id: r for r in old}
     w = {r.case_id: r for r in new}
     if case_id not in o or case_id not in w:
-        near = difflib.get_close_matches(case_id, list(o) + list(w), n=5)
+        near = difflib.get_close_matches(case_id, sorted(set(o) | set(w)), n=5)
         where = "old" if case_id not in o else "new"
         raise ValueError(f"case '{case_id}' not found in the {where} file"
                          + (f"; did you mean: {', '.join(near)}?" if near else ""))
@@ -164,6 +164,9 @@ def show_case(
             L += ["", "Details"] + details
         return "\n".join(L)
 
+    part0 = ["", "0. THE OUTPUTS (raw, side by side - see the difference yourself)"]
+    if not (is_array(ro.value) and is_array(rn.value)):
+        part0 += side_by_side(ro.value, rn.value)
     part1 = ["", f"1. OUTPUT DIFFERENCE   (tolerance: rtol={rtol:g}, atol={atol:g})"]
     part2 = ["", "2. WHAT CHANGED (likely cause - check the evidence)"]
     part3: list[str] = []
@@ -187,6 +190,12 @@ def show_case(
             xa, xb = np.asarray(va["__ndarray__"], dtype=float), np.asarray(vb["__ndarray__"], dtype=float)
             frtol, fatol = cr.tol(d.path, rtol, atol) if cr is not None else (rtol, atol)
             f = array_facts(xa, xb, frtol, fatol, str(va.get("dtype") or ""))
+            if f.worst_pos is not None and xa.shape == xb.shape:
+                win = array_window(xa, xb, f.worst_pos, f)
+                if win:
+                    if multi:
+                        part0.append(f"  {label}:")
+                    part0 += win
             fl = facts_lines(f)
             if multi:
                 part1.append(f"  {label}:")
@@ -235,7 +244,7 @@ def show_case(
                 if not noisy:
                     part2.append(f"{pre}different result (text / label / other value)")
             continue
-        part1.append(pre + d.short())
+        part1.append(("  " + d.short()) if multi and d.short().startswith(label) else pre + d.short())
         if not noisy and d.kind in _KIND_MEANING:
             what, why = _KIND_MEANING[d.kind]
             part2.append(f"{pre}{what}: {why}")
@@ -252,6 +261,8 @@ def show_case(
         if nw:
             part2.append("  the NEW version warns:")
             part2 += [f"    {x.get('category')}: {_short(x.get('message'), 140)}" for x in nw[:3]]
+    if len(part0) > 2:
+        L += part0
     L += part1 + part2
     if part3:
         seen: list[str] = []
@@ -262,3 +273,171 @@ def show_case(
     if details:
         L += ["", "Details"] + details
     return "\n".join(L)
+
+
+# ------------------------------------------------------------------ 0. the raw outputs, side by side
+
+def _summarize_arrays(v: Any) -> Any:
+    """Replace arrays by a one-line description, so the JSON view stays readable."""
+    if is_array(v):
+        return f"<{_describe(v)}>"
+    if isinstance(v, dict):
+        return {k: _summarize_arrays(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_summarize_arrays(x) for x in v]
+    return v
+
+
+def _json_lines(v: Any) -> list[str]:
+    import json
+    txt = json.dumps(_summarize_arrays(v), indent=2, sort_keys=True, default=str, ensure_ascii=True)
+    return txt.splitlines()
+
+
+def _cell(s: str, w: int) -> str:
+    return s if len(s) <= w else s[: w - 3] + "..."
+
+
+def side_by_side(old: Any, new: Any, width: int = 44, max_rows: int = 40) -> list[str]:
+    """OLD | NEW in two columns; '*' marks lines that differ (like a diff, but aligned)."""
+    a, b = _json_lines(old), _json_lines(new)
+    out = [f"    {'OLD':<{width}} | NEW"]
+    rows: list[tuple[str, str, str]] = []
+    # compare without trailing commas: '"c",' and '"c"' are the same value
+    na, nb = [x.rstrip(",") for x in a], [x.rstrip(",") for x in b]
+    sm = difflib.SequenceMatcher(a=na, b=nb, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            rows += [(" ", a[i], b[j]) for i, j in zip(range(i1, i2), range(j1, j2))]
+        else:
+            la, lb = a[i1:i2], b[j1:j2]
+            for k in range(max(len(la), len(lb))):
+                rows.append(("*", la[k] if k < len(la) else "", lb[k] if k < len(lb) else ""))
+    if len(rows) > max_rows:  # keep the differing lines and some context around them
+        keep = set()
+        for i, r in enumerate(rows):
+            if r[0] == "*":
+                keep.update(range(max(0, i - 2), min(len(rows), i + 3)))
+        keep = sorted(keep)[:max_rows] or list(range(max_rows))
+        shown, last = [], -1
+        for i in keep:
+            if i != last + 1:
+                shown.append((" ", "...", "..."))
+            shown.append(rows[i])
+            last = i
+        rows = shown
+    for m, x, y in rows:
+        out.append(f"  {m} {_cell(x, width):<{width}} | {_cell(y, width)}")
+    return out
+
+
+def array_window(xa: np.ndarray, xb: np.ndarray, center: tuple, f: Any, h: int = 5, w: int = 7) -> list[str]:
+    """The raw values around a position: OLD, NEW and NEW - OLD next to each other."""
+    if xa.ndim == 1:
+        xa, xb, center = xa[None, :], xb[None, :], (0, center[0])
+    if xa.ndim < 2:
+        return []
+    r, c = int(center[0]), int(center[1])
+    r0 = max(0, min(r - h // 2, xa.shape[0] - h))
+    c0 = max(0, min(c - w // 2, xa.shape[1] - w))
+    rs, cs = slice(r0, r0 + h), slice(c0, c0 + w)
+    rest = tuple(int(i) for i in center[2:])
+    pa, pb = xa[(rs, cs, *rest)], xb[(rs, cs, *rest)]
+    if pa.ndim != 2:
+        return []
+    integer = bool(np.all(np.isfinite(pa)) and np.all(pa == np.round(pa)) and np.all(pb == np.round(pb)))
+
+    def fmt(x: float, sign: bool = False) -> str:
+        if integer:
+            return f"{int(x):+d}" if sign else f"{int(x)}"
+        return f"{x:+.3g}" if sign else f"{x:.4g}"
+
+    da = [[fmt(x) for x in row] for row in pa]
+    db = [[fmt(x) for x in row] for row in pb]
+    dd = [["." if x == 0 else fmt(x, True) for x in row] for row in (pb - pa)]
+    cw = max(len(x) for blk in (da, db, dd) for row in blk for x in row) + 1
+    bw = cw * pa.shape[1]
+    where = f"rows {r0}..{r0 + pa.shape[0] - 1}, cols {c0}..{c0 + pa.shape[1] - 1}"
+    if rest:
+        where += ", channel " + ",".join(map(str, rest)) if f.is_image else f", index {rest}"
+    out = [f"  raw values around the largest difference ({where}):",
+           f"    {'OLD':<{bw}}   {'NEW':<{bw}}   NEW - OLD  ('.' = same)"]
+    for i in range(pa.shape[0]):
+        out.append("    " + "".join(x.rjust(cw) for x in da[i]) + "   "
+                   + "".join(x.rjust(cw) for x in db[i]) + "   " + "".join(x.rjust(cw) for x in dd[i]))
+    return out
+
+
+# ------------------------------------------------------------------ --save: full outputs as files
+
+def _png(path, img: np.ndarray) -> None:
+    """Minimal PNG writer (uint8 gray or RGB), no extra dependency."""
+    import struct
+    import zlib
+    img = np.ascontiguousarray(img.astype(np.uint8))
+    h, w = img.shape[:2]
+    ctype = 0 if img.ndim == 2 else 2
+    raw = b"".join(b"\x00" + img[y].tobytes() for y in range(h))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    with open(path, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, ctype, 0, 0, 0))
+                 + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def _images(v: Any, path: str = "") -> list[tuple[str, dict]]:
+    out = []
+    if is_array(v) and "__ndarray__" in v:
+        shp = v.get("shape") or []
+        if v.get("dtype") == "uint8" and len(shp) in (2, 3) and (len(shp) == 2 or shp[-1] in (1, 3, 4)):
+            out.append((path or "output", v))
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            out += _images(x, f"{path}.{k}" if path else k)
+    elif isinstance(v, list):
+        for i, x in enumerate(v[:20]):
+            out += _images(x, f"{path}[{i}]")
+    return out
+
+
+def save_case(old: list[OutputRecord], new: list[OutputRecord], case_id: str, folder: str) -> list[str]:
+    """Write the complete OLD and NEW outputs of one case, to compare in your own tools."""
+    import json
+    from pathlib import Path
+    o = {r.case_id: r for r in old}.get(case_id)
+    w = {r.case_id: r for r in new}.get(case_id)
+    if o is None or w is None:
+        raise ValueError(f"case '{case_id}' not found")
+    d = Path(folder)
+    d.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", case_id)
+    written = []
+    for tag, r in (("old", o), ("new", w)):
+        p = d / f"{safe}.{tag}.json"
+        p.write_text(json.dumps({"case_id": r.case_id, "output": r.value, "error": r.error,
+                                 "warnings": r.warnings}, indent=2, default=str), encoding="utf-8")
+        written.append(str(p))
+    io_ = dict(_images(o.value)) if o.error is None else {}
+    in_ = dict(_images(w.value)) if w.error is None else {}
+    for name in io_:
+        if name not in in_:
+            continue
+        a = np.asarray(io_[name]["__ndarray__"], dtype=np.uint8)
+        b = np.asarray(in_[name]["__ndarray__"], dtype=np.uint8)
+        stem = safe + ("" if name == "output" else "." + re.sub(r"[^A-Za-z0-9._-]+", "_", name))
+        for tag, img in (("old", a), ("new", b)):
+            p = d / f"{stem}.{tag}.png"
+            _png(p, img[..., 0] if img.ndim == 3 and img.shape[-1] == 1 else img[..., :3] if img.ndim == 3 else img)
+            written.append(str(p))
+        if a.shape == b.shape:
+            diff = np.abs(a.astype(int) - b.astype(int))
+            if diff.ndim == 3:
+                diff = diff.max(axis=2)
+            mx = int(diff.max())
+            vis = np.zeros(diff.shape, np.uint8) if mx == 0 else (np.minimum(diff * (255 // mx), 255)).astype(np.uint8)
+            p = d / f"{stem}.diff_x{255 // max(mx, 1)}.png"
+            _png(p, vis)
+            written.append(str(p))
+    return written

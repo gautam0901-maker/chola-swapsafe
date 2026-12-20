@@ -142,6 +142,8 @@ def _parser() -> argparse.ArgumentParser:
     sh.add_argument("--atol", type=float, default=1e-5)
     sh.add_argument("--normalize-text", action="store_true")
     sh.add_argument("--limit", type=int, default=8, help="differing positions to list per array")
+    sh.add_argument("--save", default=None, metavar="DIR",
+                    help="also write the complete OLD and NEW outputs to DIR (JSON; PNG + difference image for images)")
     sh.add_argument("--rules", default=None, metavar="FILE", help="comparison rules file (.toml/.json)")
     sh.add_argument("--no-rules", action="store_true", help="ignore all comparison rules")
     sh.add_argument("--baseline", metavar="OLD_AGAIN",
@@ -269,6 +271,13 @@ def main(argv: list[str] | None = None) -> int:
             return code
 
         if args.cmd == "show":
+            if args.save:
+                from .show import save_case
+                files = save_case(load_outputs(args.old), load_outputs(args.new), args.case, args.save)
+                print("Saved the complete outputs (open them in your own tools):")
+                for f in files:
+                    print(f"  {f}")
+                print()
             print(show_case(load_outputs(args.old), load_outputs(args.new), args.case,
                             rtol=args.rtol, atol=args.atol, normalize_text=args.normalize_text,
                             limit=args.limit,

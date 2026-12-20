@@ -100,7 +100,8 @@ reviewer who has to make a decision:
 | Why might it have changed? | hints: *the old version warned about this*, *all inputs affected → systematic*, *only some → depends on the data*, *difference is 1.6% of the range → rounding*, *non-deterministic* |
 | Is it real or just noise? | `--baseline old_again.jsonl`: cases that change even between two runs of the OLD version are marked NOISE and left out of the verdict |
 | What does the output difference look like, and why? | each finding first states the **output difference** (share of values, size, direction), then the **likely cause** with its evidence (see below) |
-| Can I see it myself? | `swapsafe show OLD NEW --case ID`: **1. output difference → 2. what changed (likely cause + evidence) → 3. what to do**, then details |
+| Can I see it myself? | `swapsafe show OLD NEW --case ID`: **0. the raw outputs side by side** (JSON with changed lines marked, or the raw array values around the largest difference) → **1. output difference → 2. what changed (likely cause + evidence) → 3. what to do**, then details. `--save DIR` writes the complete OLD and NEW outputs (JSON; PNG + amplified difference image for images) to open in your own tools |
+| Can I trust the summary? | every finding carries a **raw** line with the actual old and new values of one case |
 | What do I do now? | **next steps**: what to fix first, which release notes to read, which case to inspect, which `--atol` would accept rounding |
 
 The text report is plain ASCII (safe on every terminal); `--format markdown` gives the same review as
@@ -139,6 +140,15 @@ is bit-identical; only the two warp functions moved pixels, by up to 4 grey leve
 ```text
 $ swapsafe show cv_4.14.jsonl cv_5.1.jsonl --case warp_affine/synthetic0 --atol 0
 Output: 64x64x3 uint8 image in both versions
+
+0. THE OUTPUTS (raw, side by side - see the difference yourself)
+  raw values around the largest difference (rows 6..10, cols 51..57, channel 0):
+    OLD                            NEW                            NEW - OLD  ('.' = same)
+     238 248 253  47   0   0   0    238 248 253  44   0   0   0      .   .   .  -3   .   .   .
+     244 241 246 123   0   0   0    244 241 246 124   0   0   0      .   .   .  +1   .   .   .
+     243 246 253 201   0   0   0    243 245 253 205   0   0   0      .  -1   .  +4   .   .   .
+     233 231 248 244  23   0   0    233 231 248 244  22   0   0      .   .   .   .  -1   .   .
+     242 239 249 250 102   0   0    243 239 249 250 104   0   0     +1   .   .   .  +2   .   .
 
 1. OUTPUT DIFFERENCE   (tolerance: rtol=0.0001, atol=0)
   1521 of 12288 values differ (12.4%); 10767 are identical

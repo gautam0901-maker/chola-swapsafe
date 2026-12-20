@@ -351,7 +351,9 @@ def _explain(f: Finding, chs: list[ChangedCase], old_by_id: dict, new_by_id: dic
     from .show import get_path
 
     facts, kinds, diags = [], {}, {}
-    for ch in chs[:200]:
+    raw_line = ""
+    for ch_ in chs[:200]:
+        ch = ch_
         d = _first_array_diff(ch)
         ro, rn = old_by_id.get(ch.case_id), new_by_id.get(ch.case_id)
         if d is None or ro is None or rn is None:
@@ -369,6 +371,15 @@ def _explain(f: Finding, chs: list[ChangedCase], old_by_id: dict, new_by_id: dic
         fa = array_facts(xa, xb, rtol, atol, str(va.get("dtype") or ""))
         dg = diagnose(fa, small_change, _nice_up(fa.max_abs) if fa.max_abs else None, has_baseline)
         facts.append(fa)
+        if not raw_line and fa.worst_pos is not None and xa.ndim >= 2:
+            r, c = fa.worst_pos[0], fa.worst_pos[1]
+            rest = tuple(fa.worst_pos[2:])
+            c0 = max(0, min(c - 2, xa.shape[1] - 5))
+            sl = (r, slice(c0, c0 + 5), *rest)
+            fmt = (lambda v: f"{int(v)}") if fa.integer else (lambda v: f"{v:.4g}")
+            ch = f", channel {rest[0]}" if fa.is_image and rest else (f", index {rest}" if rest else "")
+            raw_line = (f"raw ({ch_.case_id}, row {r}, cols {c0}..{c0 + len(xa[sl]) - 1}{ch}): "
+                        f"old [{' '.join(fmt(v) for v in xa[sl])}] -> new [{' '.join(fmt(v) for v in xb[sl])}]")
         if dg:
             kinds[dg.kind] = kinds.get(dg.kind, 0) + 1
             diags.setdefault(dg.kind, dg)
@@ -389,6 +400,8 @@ def _explain(f: Finding, chs: list[ChangedCase], old_by_id: dict, new_by_id: dic
             line += ("; no direction" if max(up, dn) / (up + dn) < 0.6
                      else f"; mostly {'higher' if up > dn else 'lower'} in NEW")
         f.observed.append(line)
+        if raw_line:
+            f.observed.append(raw_line)
         if kinds:
             k = max(kinds, key=kinds.get)
             dg = diags[k]
