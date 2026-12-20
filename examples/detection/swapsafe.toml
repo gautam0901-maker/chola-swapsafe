@@ -1,0 +1,26 @@
+# Synthetic example (not real data): is the INT8 detector safe to replace FP32?
+# Run:  swapsafe check examples/detection/swapsafe.toml
+[vars]
+variant = "int8"
+
+[[check]]
+name = "recall, all objects"
+old = "recall_fp32.jsonl"
+new = "recall_{variant}.jsonl"
+margin = 0.01
+aggregate = "pooled"
+
+[[check]]
+name = "false positives per image"
+old = "fp_fp32.jsonl"
+new = "fp_{variant}.jsonl"
+margin = 0.25
+lower_is_better = true
+
+[[check]]
+name = "same detections per image"
+type = "diff"
+old = "out_fp32.jsonl"
+new = "out_{variant}.jsonl"
+max_change_rate = 0.05
+mode = "exact"

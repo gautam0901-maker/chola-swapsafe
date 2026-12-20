@@ -15,6 +15,13 @@ For every case we decide "changed" or "unchanged":
                 (like numpy.allclose); tiny float noise is not a change
 * ``argmax``  - vector outputs (logits, probabilities): only the top-1 class
                 counts; numeric drift is still reported
+* ``structured`` - any JSON-like output (dicts, lists, arrays from ``swapsafe
+                record``): field-by-field, with a summary of WHAT changed
+                (values, new/removed fields, longer/shorter lists, shape, dtype)
+
+Crashes are compared too (``error`` field): a case where the new system crashes
+and the old one did not ("new crash") always counts as changed. If both files
+have ``time_ms``, the speed change is reported (geometric mean ratio with CI).
 
 Then the share of changed cases gets an exact (Clopper-Pearson) confidence
 interval, compared with the largest change rate you accept:
@@ -27,17 +34,21 @@ interval, compared with the largest change rate you accept:
 from __future__ import annotations
 
 import math
+import statistics
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 from scipy.stats import beta
+from scipy.stats import t as student_t
 
 from .align import AlignmentError, Record, align
 from .compare import CompareResult, compare
 from .decision import Verdict
+from .serialize import is_array
+from .structdiff import PathChange, Tally, diff_values, summarize
 
-MODES = ("auto", "exact", "numeric", "argmax")
+MODES = ("auto", "exact", "numeric", "argmax", "structured")
 
 
 @dataclass(frozen=True)
@@ -45,6 +56,9 @@ class OutputRecord:
     case_id: str
     value: Any
     target: Any = None
+    error: Any = None  # e.g. {"type": "ValueError", "message": "..."} when the call crashed
+    time_ms: float | None = None
+    warnings: Any = None  # list of {"category": ..., "message": ...} recorded during the call
 
 
 @dataclass
@@ -53,6 +67,26 @@ class ChangedCase:
     old: Any
     new: Any
     max_abs_diff: float | None = None
+    summary: str | None = None  # structured mode / crashes: human-readable description
+
+
+@dataclass
+class Crash:
+    case_id: str
+    type: str
+    message: str
+
+
+@dataclass
+class SpeedResult:
+    n: int
+    ratio: float  # geometric mean of new/old time; > 1 = new is slower
+    ci_low: float
+    ci_high: float
+    median_old_ms: float
+    median_new_ms: float
+    max_slowdown: float | None = None
+    verdict: Verdict | None = None
 
 
 @dataclass
@@ -77,6 +111,15 @@ class AgreementResult:
     dropped_old: list[str] = field(default_factory=list)
     dropped_new: list[str] = field(default_factory=list)
     accuracy: CompareResult | None = None
+    new_crashes: list[Crash] = field(default_factory=list)
+    fixed_crashes: list[Crash] = field(default_factory=list)
+    crash_changed: int = 0  # both crash, different exception type
+    both_crash: int = 0
+    path_changes: list[PathChange] = field(default_factory=list)
+    speed: SpeedResult | None = None
+    warning_summary: list[dict] = field(default_factory=list)  # [{category, message, old, new}]
+    groups: list[dict] = field(default_factory=list)  # by case-id prefix before "/": [{group, cases, changed}]
+    changed_with_old_warning: int = 0  # changed cases that had a warning in the OLD version
     warnings: list[str] = field(default_factory=list)
     method: str = "exact Clopper-Pearson interval on the share of changed cases"
 
@@ -184,6 +227,54 @@ def _short(x: Any, width: int = 40) -> str:
 # -------------------------------------------------------------------- main
 
 
+def _unwrap(v: Any) -> Any:
+    """Arrays saved by `swapsafe record` -> plain nested lists (for numeric/argmax)."""
+    return v["__ndarray__"] if is_array(v) and "__ndarray__" in v else v
+
+
+def _needs_structure(v: Any) -> bool:
+    if isinstance(v, dict):
+        return True
+    if isinstance(v, (list, tuple)):
+        return any(_needs_structure(x) for x in v)
+    return False
+
+
+def _err_type(e: Any) -> str:
+    return str(e.get("type", "Error")) if isinstance(e, dict) else str(e)
+
+
+def _err_msg(e: Any) -> str:
+    return str(e.get("message", "")) if isinstance(e, dict) else ""
+
+
+def speed_change(
+    old_ms: list[float], new_ms: list[float], confidence: float = 0.95,
+    max_slowdown: float | None = None,
+) -> SpeedResult | None:
+    """Paired speed comparison on log(new/old): geometric-mean ratio with a t interval."""
+    pairs = [(a, b) for a, b in zip(old_ms, new_ms) if a and b and a > 0 and b > 0]
+    if len(pairs) < 2:
+        return None
+    logs = np.log(np.array([b for _, b in pairs]) / np.array([a for a, _ in pairs]))
+    n, m = len(logs), float(logs.mean())
+    sd = float(logs.std(ddof=1))
+    half = float(student_t.ppf(0.5 + confidence / 2, n - 1)) * sd / math.sqrt(n) if sd > 0 else 0.0
+    lo, hi = math.exp(m - half), math.exp(m + half)
+    verdict = None
+    if max_slowdown is not None:
+        if max_slowdown <= 0:
+            raise ValueError("max_slowdown must be > 0 (e.g. 1.2 = at most 20% slower)")
+        verdict = (Verdict.SAFE if hi < max_slowdown
+                   else Verdict.WORSE if lo > max_slowdown else Verdict.NOT_ENOUGH_DATA)
+    return SpeedResult(
+        n=n, ratio=math.exp(m), ci_low=lo, ci_high=hi,
+        median_old_ms=float(statistics.median(a for a, _ in pairs)),
+        median_new_ms=float(statistics.median(b for _, b in pairs)),
+        max_slowdown=max_slowdown, verdict=verdict,
+    )
+
+
 def compare_outputs(
     old: list[OutputRecord],
     new: list[OutputRecord],
@@ -196,6 +287,7 @@ def compare_outputs(
     allow_missing: bool = False,
     confidence: float = 0.95,
     accuracy_margin: float | None = None,
+    max_slowdown: float | None = None,
 ) -> AgreementResult:
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
@@ -203,21 +295,60 @@ def compare_outputs(
         raise ValueError("max_change_rate must be between 0 and 1 (e.g. 0.01 = 1%)")
 
     ids, o, w, only_old, only_new = _pair(old, new, allow_missing)
+    ok_ids = [c for c in ids if o[c].error is None and w[c].error is None]
 
     if mode == "auto":
-        numeric = all(_is_numeric(o[c].value) and _is_numeric(w[c].value) for c in ids)
-        mode = "numeric" if numeric else "exact"
+        vals = [o[c].value for c in ok_ids] + [w[c].value for c in ok_ids]
+        if any(_needs_structure(v) for v in vals):
+            mode = "structured"
+        elif vals and all(_is_numeric(v) for v in vals):
+            mode = "numeric"
+        else:
+            mode = "exact"
     if mode in ("numeric", "argmax"):
-        bad = [c for c in ids if not (_is_numeric(o[c].value) and _is_numeric(w[c].value))]
+        bad = [c for c in ok_ids
+               if not (_is_numeric(_unwrap(o[c].value)) and _is_numeric(_unwrap(w[c].value)))]
         if bad:
             raise ValueError(f"mode '{mode}' needs numbers or number lists; e.g. case '{bad[0]}' is not")
 
     changed: list[ChangedCase] = []
     case_max_diffs: list[float] = []
     shape_mismatch = 0
+    new_crashes: list[Crash] = []
+    fixed_crashes: list[Crash] = []
+    crash_changed = both_crash = 0
+    per_case_diffs: list[list] = []
+    tally = Tally()
 
     for c in ids:
+        eo, ew = o[c].error, w[c].error
+        # --- crashes first
+        if eo is not None or ew is not None:
+            if eo is None:
+                new_crashes.append(Crash(c, _err_type(ew), _err_msg(ew)))
+                changed.append(ChangedCase(c, "ok", "crash",
+                                           summary=f"NEW CRASH {_err_type(ew)}: {_short(_err_msg(ew), 60)}"))
+            elif ew is None:
+                fixed_crashes.append(Crash(c, _err_type(eo), _err_msg(eo)))
+                changed.append(ChangedCase(c, "crash", "ok",
+                                           summary=f"crash FIXED (was {_err_type(eo)})"))
+            else:
+                both_crash += 1
+                if _err_type(eo) != _err_type(ew):
+                    crash_changed += 1
+                    changed.append(ChangedCase(c, _err_type(eo), _err_type(ew),
+                                               summary=f"crash type {_err_type(eo)} -> {_err_type(ew)}"))
+            continue
+
         a, b = o[c].value, w[c].value
+        if mode == "structured":
+            diffs = diff_values(a, b, rtol=rtol, atol=atol, normalize_text=normalize_text, tally=tally)
+            per_case_diffs.append(diffs)
+            if diffs:
+                more = f" (+{len(diffs) - 1} more)" if len(diffs) > 1 else ""
+                changed.append(ChangedCase(c, None, None, summary=diffs[0].short() + more))
+            continue
+
         if mode == "exact":
             if normalize_text:
                 a, b = _norm_text(a), _norm_text(b)
@@ -225,15 +356,17 @@ def compare_outputs(
                 changed.append(ChangedCase(c, a, b))
             continue
 
+        a, b = _unwrap(a), _unwrap(b)
         xa, xb = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
         if xa.shape != xb.shape:
             shape_mismatch += 1
             changed.append(ChangedCase(c, f"shape {xa.shape}", f"shape {xb.shape}"))
             continue
-        diff = np.abs(xa - xb)
+        with np.errstate(invalid="ignore"):
+            diff = np.abs(xa - xb)
         both_nan = np.isnan(xa) & np.isnan(xb)
         diff = np.where(both_nan, 0.0, diff)
-        cmax = float(np.nanmax(diff)) if diff.size else 0.0
+        cmax = float(np.nanmax(diff)) if diff.size and not np.isnan(diff).all() else 0.0
         if np.isnan(diff).any():  # NaN on one side only
             cmax = float("inf")
         case_max_diffs.append(cmax)
@@ -248,6 +381,17 @@ def compare_outputs(
             if ia != ib:
                 changed.append(ChangedCase(c, f"class {ia}", f"class {ib}", cmax))
 
+    # most important first: new crashes, then changed crashes, then fixed crashes, then the rest
+    def _rank(ch: ChangedCase) -> int:
+        if ch.summary and ch.summary.startswith("NEW CRASH"):
+            return 0
+        if ch.summary and ch.summary.startswith("crash type"):
+            return 1
+        if ch.summary and ch.summary.startswith("crash FIXED"):
+            return 2
+        return 3
+    changed.sort(key=_rank)  # stable: case order is kept inside each group
+
     n, k = len(ids), len(changed)
     lo, hi = change_rate_ci(k, n, confidence)
     if hi < max_change_rate:
@@ -260,10 +404,12 @@ def compare_outputs(
     warnings: list[str] = []
     if shape_mismatch:
         warnings.append(f"{shape_mismatch} case(s) have outputs of different shapes (counted as changed).")
-    if mode == "exact" and not normalize_text and any(
-        isinstance(o[c].value, str) for c in ids[:50]
+    if mode in ("exact", "structured") and not normalize_text and any(
+        isinstance(o[c].value, str) for c in ok_ids[:50]
     ):
         warnings.append("Text is compared exactly; use --normalize-text to ignore whitespace differences.")
+    if both_crash:
+        warnings.append(f"{both_crash} case(s) crash in BOTH versions (same type = not counted as changed).")
 
     diffs = np.array(case_max_diffs) if case_max_diffs else None
     finite = diffs[np.isfinite(diffs)] if diffs is not None else None
@@ -275,12 +421,52 @@ def compare_outputs(
             "classifiers use --mode argmax to compare only the predicted class."
         )
 
+    path_changes = summarize(per_case_diffs, n, tally) if mode == "structured" else []
+    if mode == "structured" and ok_ids and n and k / n > 0.5:
+        vals = [p for p in path_changes if p.kind == "value" and p.max_abs_diff is not None]
+        if vals and all(p.max_abs_diff < 1e-2 for p in vals):
+            warnings.append("Most changes are small number differences; if that is float noise, "
+                            "raise --atol/--rtol.")
+
     # Optional: accuracy against targets, using the main paired engine.
     acc = None
     if accuracy_margin is not None:
         acc = _accuracy(ids, o, w, mode, normalize_text, accuracy_margin, confidence)
         if acc is None:
             warnings.append("--margin given, but not every case has a target in both files; accuracy skipped.")
+
+    # Warnings: which ones appear in old / new, and did old warnings announce the changes?
+    wcount: dict = {}
+    for side, recs in (("old", o), ("new", w)):
+        for c in ids:
+            for wm in recs[c].warnings or []:
+                if isinstance(wm, dict):
+                    key = (str(wm.get("category", "Warning")), str(wm.get("message", ""))[:120])
+                    wcount.setdefault(key, {"old": 0, "new": 0})[side] += 1
+    warning_summary = [
+        {"category": k[0], "message": k[1], "old": v["old"], "new": v["new"]}
+        for k, v in sorted(wcount.items(), key=lambda kv: -(kv[1]["old"] + kv[1]["new"]))
+    ]
+    changed_ids = {ch.case_id for ch in changed}
+    changed_with_old_warning = sum(1 for c in changed_ids if o[c].warnings)
+
+    # Case ids like "resize/img01" -> per-group summary ("which operation changed?")
+    groups: list[dict] = []
+    if ids and all("/" in c for c in ids):
+        tot: dict = {}
+        for c in ids:
+            g = c.split("/", 1)[0]
+            t = tot.setdefault(g, [0, 0])
+            t[0] += 1
+            t[1] += c in changed_ids
+        if 1 < len(tot) < len(ids):
+            groups = [{"group": g, "cases": t[0], "changed": t[1]}
+                      for g, t in sorted(tot.items(), key=lambda kv: (-kv[1][1] / kv[1][0], kv[0]))]
+
+    speed = speed_change([o[c].time_ms for c in ok_ids], [w[c].time_ms for c in ok_ids],
+                         confidence, max_slowdown)
+    if max_slowdown is not None and speed is None:
+        warnings.append("--max-slowdown given, but the files have no time_ms; speed not checked.")
 
     return AgreementResult(
         mode=mode,
@@ -292,8 +478,8 @@ def compare_outputs(
         max_change_rate=max_change_rate,
         confidence=confidence,
         verdict=verdict,
-        rtol=rtol if mode == "numeric" else None,
-        atol=atol if mode == "numeric" else None,
+        rtol=rtol if mode in ("numeric", "structured") else None,
+        atol=atol if mode in ("numeric", "structured") else None,
         suggested_n=None if verdict is not Verdict.NOT_ENOUGH_DATA
         else plan_change_rate(max_change_rate, k / n, confidence),
         shape_mismatches=shape_mismatch,
@@ -304,6 +490,15 @@ def compare_outputs(
         dropped_old=only_old,
         dropped_new=only_new,
         accuracy=acc,
+        new_crashes=new_crashes,
+        fixed_crashes=fixed_crashes,
+        crash_changed=crash_changed,
+        both_crash=both_crash,
+        path_changes=path_changes,
+        speed=speed,
+        warning_summary=warning_summary,
+        changed_with_old_warning=changed_with_old_warning,
+        groups=groups,
         warnings=warnings,
     )
 
@@ -315,7 +510,10 @@ def _accuracy(ids, o, w, mode, normalize_text, margin, confidence) -> CompareRes
         if o[c].target != w[c].target:
             raise AlignmentError(f"case '{c}' has different targets in old and new")
 
-    def correct(value: Any, target: Any) -> float:
+    def correct(rec: OutputRecord) -> float:
+        if rec.error is not None:  # a crash is never a correct answer
+            return 0.0
+        value, target = _unwrap(rec.value), rec.target
         if mode == "argmax":
             return float(int(np.argmax(np.asarray(value, dtype=float))) == int(target))
         if normalize_text:
@@ -324,6 +522,6 @@ def _accuracy(ids, o, w, mode, normalize_text, margin, confidence) -> CompareRes
             return float(value == target)
         return float(value == target or str(value) == str(target))
 
-    old_r = [Record(c, correct(o[c].value, o[c].target)) for c in ids]
-    new_r = [Record(c, correct(w[c].value, w[c].target)) for c in ids]
+    old_r = [Record(c, correct(o[c])) for c in ids]
+    new_r = [Record(c, correct(w[c])) for c in ids]
     return compare(align(old_r, new_r), margin, confidence=confidence)

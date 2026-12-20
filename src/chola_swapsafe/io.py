@@ -160,9 +160,21 @@ def load_outputs(
         if key is None:
             raise InputError(f"{where}: no output (expected one of {OUTPUT_KEYS})")
         _, tgt = _pick(row, TARGET_KEYS, target_field)
+        err = row.get("error")
+        tms = row.get("time_ms")
         if is_csv:
             val, tgt = _csv_cell(val), (None if tgt in (None, "") else _csv_cell(tgt))
-        out.append(OutputRecord(case_id=str(cid), value=val, target=tgt))
+            err = None if err in (None, "") else _csv_cell(err)
+            tms = None if tms in (None, "") else _csv_cell(tms)
+        try:
+            tms = None if tms is None else float(tms)
+        except (TypeError, ValueError) as e:
+            raise InputError(f"{where}: time_ms must be a number, got {tms!r}") from e
+        wns = row.get("warnings")
+        if is_csv:
+            wns = None if wns in (None, "") else _csv_cell(wns)
+        out.append(OutputRecord(case_id=str(cid), value=val, target=tgt, error=err or None,
+                                time_ms=tms, warnings=wns or None))
     if not out:
         raise InputError(f"{path}: no rows found")
     return out

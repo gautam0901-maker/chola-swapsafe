@@ -22,3 +22,16 @@ jobs:
       - run: pytest -q
       - run: swapsafe compare examples/old.jsonl examples/new.jsonl --margin 0.02
       - run: swapsafe diff examples/runtime_a.jsonl examples/runtime_b.jsonl --max-change-rate 0.01 --mode argmax --margin 0.01
+      - name: pandas upgrade example (expected to report CHANGED = exit code 1)
+        shell: bash
+        run: |
+          set +e
+          swapsafe diff examples/pandas_upgrade/pandas_2.2.3.jsonl examples/pandas_upgrade/pandas_3.1.2.jsonl --max-change-rate 0.05
+          test $? -eq 1
+      - name: init + record + diff round trip
+        shell: bash
+        run: |
+          swapsafe init numpy:sort -o ci_harness.py
+          swapsafe record ci_harness.py -o a.jsonl
+          swapsafe record ci_harness.py -o b.jsonl
+          swapsafe diff a.jsonl b.jsonl --max-change-rate 0.02

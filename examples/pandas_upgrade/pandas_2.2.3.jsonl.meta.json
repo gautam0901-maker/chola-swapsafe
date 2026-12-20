@@ -1,0 +1,20 @@
+{
+  "harness": "examples/pandas_upgrade/harness.py",
+  "harness_sha256": "1dcc7d3e348db80638e71a0bdd661705e07595134190e5acc2c9f02184844964",
+  "cases": 24,
+  "errors": 0,
+  "repeat": 5,
+  "total_seconds": 0.085,
+  "environment": {
+    "swapsafe": "0.2.0.dev0",
+    "python": "3.13.18",
+    "implementation": "CPython",
+    "platform": "Linux-6.18.44-fc-v3140-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "packages": {
+      "pandas": "2.2.3",
+      "numpy": "2.5.5"
+    },
+    "recorded_at": "2026-12-20T10:29:55Z"
+  }
+}

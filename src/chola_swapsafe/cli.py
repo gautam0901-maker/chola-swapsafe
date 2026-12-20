@@ -1,4 +1,4 @@
-"""Command line: ``swapsafe compare``, ``swapsafe diff`` and ``swapsafe plan``.
+"""Command line: ``swapsafe compare | diff | check | init | record | plan``.
 
 Exit codes for ``compare`` and ``diff`` (useful in CI):
   0 = SAFE or BETTER, 1 = WORSE / CHANGED, 2 = NOT_ENOUGH_DATA, 3 = input/usage error
@@ -12,9 +12,14 @@ import sys
 from . import __version__
 from .agreement import compare_outputs, plan_change_rate
 from .align import AlignmentError, align
+from .check import ConfigError, overall, run_checks
+from .check import to_markdown as check_md
+from .check import to_text as check_text
 from .compare import compare
+from .init import write_harness
 from .io import InputError, load_outputs, load_records
 from .planner import plan_binary, plan_continuous
+from .record import HarnessError, record
 from .report import (
     agreement_to_json,
     agreement_to_markdown,
@@ -43,6 +48,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     c.add_argument("--confidence", type=float, default=0.95)
     c.add_argument("--lower-is-better", action="store_true", help="e.g. error rate, latency")
+    c.add_argument(
+        "--aggregate", choices=["mean", "pooled"], default="mean",
+        help="mean: average per case, every case counts equally; pooled: all items / all runs "
+        "together (e.g. detection recall over all objects), cases used as clusters",
+    )
     c.add_argument("--allow-missing", action="store_true", help="drop cases present on one side only")
     c.add_argument("--score-field", default=None, help="name of the score column/key")
     c.add_argument("--case-field", default=None, help="name of the case id column/key")
@@ -61,9 +71,14 @@ def _parser() -> argparse.ArgumentParser:
         help="largest share of cases whose output may change (0.01 = 1%%). Choose it BEFORE looking.",
     )
     d.add_argument(
-        "--mode", choices=["auto", "exact", "numeric", "argmax"], default="auto",
-        help="exact: labels/text; numeric: numbers within tolerance; argmax: top-1 class of a vector "
-        "(auto: numeric if all outputs are numbers, else exact)",
+        "--mode", choices=["auto", "exact", "numeric", "argmax", "structured"], default="auto",
+        help="exact: labels/text; numeric: numbers within tolerance; argmax: top-1 class of a vector; "
+        "structured: dicts/lists/arrays field by field with a 'what changed' summary "
+        "(auto: structured for dicts, numeric for numbers, else exact)",
+    )
+    d.add_argument(
+        "--max-slowdown", type=float, default=None,
+        help="if both files have time_ms: fail when new/old time is above this (1.2 = 20%% slower)",
     )
     d.add_argument("--rtol", type=float, default=1e-4, help="relative tolerance (numeric mode)")
     d.add_argument("--atol", type=float, default=1e-5, help="absolute tolerance (numeric mode)")
@@ -79,6 +94,32 @@ def _parser() -> argparse.ArgumentParser:
     d.add_argument("--target-field", default=None)
     d.add_argument("--format", choices=["text", "markdown", "json"], default="text")
     d.add_argument("--show-changed", type=int, default=10)
+
+    r = sub.add_parser(
+        "record",
+        help="run a test script (harness with cases() and run(x)) and save outputs, crashes and timing",
+    )
+    r.add_argument("harness", help="Python file defining cases() and run(x)")
+    r.add_argument("-o", "--output", required=True, help="where to write the results (.jsonl)")
+    r.add_argument("--repeat", type=int, default=1, help="calls per case; the median time is kept")
+    r.add_argument("--warmup", type=int, default=1, help="untimed calls before recording")
+
+    it = sub.add_parser(
+        "init",
+        help="write a ready-to-edit test script for a target: model.onnx, package.module:function, "
+        "or a command line",
+    )
+    it.add_argument("target", help='e.g. model.onnx | numpy:sort | "mytool --in {input}"')
+    it.add_argument("-o", "--output", default="harness.py")
+    it.add_argument("--kind", choices=["onnx", "function", "cli"], default=None,
+                    help="override the detected kind")
+    it.add_argument("--force", action="store_true", help="overwrite an existing file")
+
+    ck = sub.add_parser("check", help="run several checks from a TOML file; SAFE only if all pass")
+    ck.add_argument("config", help="e.g. swapsafe.toml")
+    ck.add_argument("--var", action="append", default=[], metavar="NAME=VALUE",
+                    help="set/override a [vars] value, e.g. --var variant=int8 (repeatable)")
+    ck.add_argument("--format", choices=["text", "markdown"], default="text")
 
     pl = sub.add_parser("plan", help="how many test cases do I need?")
     g = pl.add_mutually_exclusive_group(required=True)
@@ -140,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
                 allow_missing=args.allow_missing,
                 confidence=args.confidence,
                 accuracy_margin=args.margin,
+                max_slowdown=args.max_slowdown,
             )
             if args.format == "json":
                 print(agreement_to_json(res))
@@ -150,13 +192,52 @@ def main(argv: list[str] | None = None) -> int:
             code = res.verdict.exit_code
             if res.accuracy is not None:
                 code = max(code, res.accuracy.verdict.exit_code)
+            if res.speed is not None and res.speed.verdict is not None:
+                code = max(code, res.speed.verdict.exit_code)
             return code
+
+        if args.cmd == "check":
+            overrides = {}
+            for item in args.var:
+                if "=" not in item:
+                    raise ValueError(f"--var needs NAME=VALUE, got '{item}'")
+                k, v = item.split("=", 1)
+                overrides[k.strip()] = v.strip()
+            outcomes = run_checks(args.config, overrides)
+            title = ", ".join(f"{k}={v}" for k, v in overrides.items())
+            fmt = check_md if args.format == "markdown" else check_text
+            print(fmt(outcomes, title))
+            return overall(outcomes).exit_code
+
+        if args.cmd == "init":
+            kind = write_harness(args.target, args.output, args.kind, args.force)
+            what = {"onnx": "an ONNX model", "function": "a Python function", "cli": "a command line"}[kind]
+            print(
+                f"Detected {what} -> wrote {args.output}\n"
+                f"Next: check cases() in {args.output} (use your real inputs if you can), then\n"
+                f"  swapsafe record {args.output} -o old.jsonl     (old environment)\n"
+                f"  swapsafe record {args.output} -o new.jsonl     (new environment)\n"
+                f"  swapsafe diff old.jsonl new.jsonl --max-change-rate 0.01"
+            )
+            return 0
+
+        if args.cmd == "record":
+            meta = record(args.harness, args.output, repeat=args.repeat, warmup=args.warmup,
+                          progress=True)
+            env = meta["environment"]
+            pk = ", ".join(f"{k} {v}" for k, v in env["packages"].items()) or "none listed (set PACKAGES)"
+            print(
+                f"Recorded {meta['cases']} cases ({meta['errors']} crashed) in {meta['total_seconds']} s "
+                f"-> {args.output}\n  Python {env['python']} on {env['platform']}\n  Packages: {pk}"
+            )
+            return 0
 
         old = load_records(args.old, score_field=args.score_field, case_field=args.case_field)
         new = load_records(args.new, score_field=args.score_field, case_field=args.case_field)
         data = align(old, new, allow_missing=args.allow_missing)
-        res = compare(data, args.margin, confidence=args.confidence, lower_is_better=args.lower_is_better)
-    except (InputError, AlignmentError, ValueError) as e:
+        res = compare(data, args.margin, confidence=args.confidence,
+                      lower_is_better=args.lower_is_better, aggregate=args.aggregate)
+    except (InputError, AlignmentError, HarnessError, ConfigError, ValueError) as e:
         print(f"swapsafe: error: {e}", file=sys.stderr)
         return 3
 

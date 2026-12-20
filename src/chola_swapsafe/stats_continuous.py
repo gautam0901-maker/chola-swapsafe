@@ -95,3 +95,63 @@ def paired_continuous(
         n_worse=int((d < 0).sum()),
         confidence=confidence,
     )
+
+
+def paired_pooled(
+    old_sum: np.ndarray,
+    new_sum: np.ndarray,
+    old_count: np.ndarray,
+    new_count: np.ndarray,
+    confidence: float = 0.95,
+    n_resamples: int = 10_000,
+    seed: int | None = 0,
+) -> PairedContinuousResult:
+    """Pooled ("ratio of sums") comparison with cases as clusters.
+
+    Example: detection recall = all found objects / all objects, where each image
+    (case) holds several objects. The rate is computed over all items, but the
+    uncertainty is computed over cases, because items inside one case are not
+    independent.
+
+    Interval = the wider of a paired cluster bootstrap (percentile) and a
+    delta-method t interval (ratio estimator linearisation).
+    """
+    so, sn = np.asarray(old_sum, float), np.asarray(new_sum, float)
+    co, cn = np.asarray(old_count, float), np.asarray(new_count, float)
+    n = so.size
+    if not (sn.size == co.size == cn.size == n) or n < 2:
+        raise ValueError("need at least 2 cases with sums and counts for old and new")
+    if co.sum() <= 0 or cn.sum() <= 0:
+        raise ValueError("counts must be positive")
+    ro, rn = so.sum() / co.sum(), sn.sum() / cn.sum()
+    diff = rn - ro
+
+    # delta method: linearised per-case contributions
+    z = (sn - rn * cn) / cn.mean() - (so - ro * co) / co.mean()
+    sd_z = float(z.std(ddof=1))
+    half = stats.t.ppf(0.5 + confidence / 2, n - 1) * sd_z / np.sqrt(n)
+    t_lo, t_hi = diff - half, diff + half
+
+    # paired cluster bootstrap (resample cases), in chunks to bound memory
+    rng = np.random.default_rng(seed)
+    boots = np.empty(n_resamples)
+    chunk = max(1, min(n_resamples, 2_000_000 // max(n, 1)))
+    for start in range(0, n_resamples, chunk):
+        m = min(chunk, n_resamples - start)
+        idx = rng.integers(0, n, size=(m, n))
+        boots[start:start + m] = (sn[idx].sum(1) / cn[idx].sum(1)) - (so[idx].sum(1) / co[idx].sum(1))
+    a = (1 - confidence) / 2
+    b_lo, b_hi = np.quantile(boots, [a, 1 - a])
+
+    lo, hi = (min(t_lo, b_lo), max(t_hi, b_hi)) if sd_z > 0 else (diff, diff)
+    per_case = sn / np.where(cn > 0, cn, 1) - so / np.where(co > 0, co, 1)
+    nonzero = per_case[per_case != 0]
+    wil_p = float(stats.wilcoxon(nonzero).pvalue) if nonzero.size >= 1 else 1.0
+    return PairedContinuousResult(
+        n=n, mean_old=float(ro), mean_new=float(rn), diff=float(diff), sd_diff=sd_z,
+        ci_low=float(lo), ci_high=float(hi), t_ci_low=float(t_lo), t_ci_high=float(t_hi),
+        wilcoxon_p=wil_p, n_improved=int((per_case > 0).sum()), n_worse=int((per_case < 0).sum()),
+        confidence=confidence,
+        method="pooled rate (ratio of sums); wider of paired cluster bootstrap "
+               f"({n_resamples:,} resamples over cases) and delta-method t interval",
+    )
